@@ -81,8 +81,9 @@ type FilesystemPolicy struct {
 }
 
 type FileMask struct {
-	Root       string
-	AllowFiles []string
+	Root             string
+	AllowFiles       []string
+	AllowDirectories []string
 }
 
 type NetworkPolicy struct {
@@ -205,7 +206,11 @@ func toModelFileMasks(masks []FileMask) []model.FileMask {
 	}
 	out := make([]model.FileMask, len(masks))
 	for i, mask := range masks {
-		out[i] = model.FileMask{Root: mask.Root, AllowFiles: append([]string(nil), mask.AllowFiles...)}
+		out[i] = model.FileMask{
+			Root:             mask.Root,
+			AllowFiles:       append([]string(nil), mask.AllowFiles...),
+			AllowDirectories: append([]string(nil), mask.AllowDirectories...),
+		}
 	}
 	return out
 }

@@ -147,6 +147,67 @@ func TestExactFilePermissions(t *testing.T) {
 	}
 }
 
+func TestScopedDirectoryPermissions(t *testing.T) {
+	t.Parallel()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowedDirectory := filepath.Join(root, "allowed")
+	siblingDirectory := filepath.Join(root, "sibling")
+	allowedFile := filepath.Join(allowedDirectory, "entry.txt")
+	blockedFile := filepath.Join(allowedDirectory, "blocked.txt")
+	siblingFile := filepath.Join(siblingDirectory, "entry.txt")
+	for path, content := range map[string]string{allowedFile: "allowed", blockedFile: "blocked", siblingFile: "sibling"} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy := model.Policy{Seatbelt: model.SeatbeltPolicy{DefaultAction: model.SeatbeltDefaultAllow}, Filesystem: model.FilesystemPolicy{
+		WriteAllow: []string{root},
+		WriteDeny:  []string{blockedFile},
+		ReadMasks:  []model.FileMask{{Root: root, AllowDirectories: []string{allowedDirectory}}},
+		WriteMasks: []model.FileMask{{Root: root, AllowDirectories: []string{allowedDirectory}}},
+	}}
+	for _, tc := range []struct {
+		name    string
+		argv    []string
+		allowed bool
+	}{
+		{"read-directory", []string{"/bin/ls", allowedDirectory}, true},
+		{"read-child", []string{"/bin/cat", allowedFile}, true},
+		{"read-sibling", []string{"/bin/cat", siblingFile}, false},
+		{"write-child", []string{"/bin/sh", "-c", "printf updated > \"$1\"", "sh", allowedFile}, true},
+		{"write-hard-deny", []string{"/bin/sh", "-c", "printf updated > \"$1\"", "sh", blockedFile}, false},
+		{"create-child", []string{"/usr/bin/touch", filepath.Join(allowedDirectory, "created.txt")}, true},
+		{"write-sibling", []string{"/bin/sh", "-c", "printf updated > \"$1\"", "sh", siblingFile}, false},
+		{"create-sibling", []string{"/usr/bin/touch", filepath.Join(siblingDirectory, "created.txt")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := runProfile(t, policy, tc.argv...); (err == nil) != tc.allowed {
+				t.Fatalf("allowed=%v, error=%v", tc.allowed, err)
+			}
+		})
+	}
+
+	profile, err := buildProfile(policy, root, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(allowedDirectory); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(allowedDirectory, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command(sandboxExecPath, "-p", profile, "/bin/cat", allowedDirectory).Run(); err == nil {
+		t.Fatal("directory replacement allowed file content access")
+	}
+}
+
 func TestCapabilityReportsExactFilePermissions(t *testing.T) {
 	report := New().Check(context.Background())
 	if !report.Available {
@@ -194,6 +255,18 @@ func TestExactFilePermissionsHardDenyAndNestedMasks(t *testing.T) {
 				t.Fatalf("allowed=%v, error=%v", tc.allowed, err)
 			}
 		})
+	}
+}
+
+func TestDeniedExactFileNeedsNoMetadataRules(t *testing.T) {
+	file := "/root/sub/file"
+	outer := resolvedFileMask{root: "/root", allowFiles: []string{file}}
+	inner := resolvedFileMask{root: "/root/sub"}
+	var profile strings.Builder
+	writeExactFileReadMetadataRules(&profile, nil, []resolvedFileMask{outer, inner})
+	writeExactFileWriteReadMetadataRules(&profile, []string{file}, []string{file}, nil, []resolvedFileMask{outer})
+	if profile.Len() != 0 {
+		t.Fatalf("unexpected metadata permissions for denied file: %s", profile.String())
 	}
 }
 

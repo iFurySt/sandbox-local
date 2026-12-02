@@ -448,7 +448,11 @@ func toPublicFileMasks(masks []model.FileMask) []sandbox.FileMask {
 	}
 	out := make([]sandbox.FileMask, len(masks))
 	for i, mask := range masks {
-		out[i] = sandbox.FileMask{Root: mask.Root, AllowFiles: append([]string(nil), mask.AllowFiles...)}
+		out[i] = sandbox.FileMask{
+			Root:             mask.Root,
+			AllowFiles:       append([]string(nil), mask.AllowFiles...),
+			AllowDirectories: append([]string(nil), mask.AllowDirectories...),
+		}
 	}
 	return out
 }

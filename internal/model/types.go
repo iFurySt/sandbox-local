@@ -81,11 +81,12 @@ type FilesystemPolicy struct {
 }
 
 // FileMask restricts access inside Root to the already-existing regular files
-// listed in AllowFiles. Backends must reject this policy when they cannot
-// enforce exact-file permissions.
+// and directories listed in AllowFiles and AllowDirectories. Backends must
+// reject this policy when they cannot enforce scoped filesystem permissions.
 type FileMask struct {
-	Root       string
-	AllowFiles []string
+	Root             string
+	AllowFiles       []string
+	AllowDirectories []string
 }
 
 func (p Policy) RequiresExactFilePermissions() bool {

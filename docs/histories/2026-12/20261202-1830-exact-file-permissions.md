@@ -13,3 +13,5 @@
 
 - `go test ./...` passed in a detached External acceptance workspace.
 - macOS Seatbelt regressions cover allowed and sibling/child-denied reads, content-only writes, write-only metadata preflight, hard deny priority, nested masks, symlink and directory replacement after profile preparation, and the public SDK path.
+
+元数据预检现在只为最终允许的文件生成规则，同时核对嵌套读掩码和显式禁写路径。已存在的子目录也可作为单次范围授权，目录本身与其后代受到同一掩码、硬拒绝和对象类型约束。
