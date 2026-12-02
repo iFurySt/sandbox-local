@@ -147,6 +147,40 @@ func TestExactFilePermissions(t *testing.T) {
 	}
 }
 
+func TestScopedDirectoryPermissionsIntersectNestedMasks(t *testing.T) {
+	t.Parallel()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowedDirectory := filepath.Join(root, "allowed")
+	nestedDirectory := filepath.Join(allowedDirectory, "nested")
+	if err := os.MkdirAll(nestedDirectory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	policy := model.Policy{Seatbelt: model.SeatbeltPolicy{DefaultAction: model.SeatbeltDefaultAllow}, Filesystem: model.FilesystemPolicy{
+		WriteAllow: []string{allowedDirectory},
+		WriteMasks: []model.FileMask{
+			{Root: root, AllowDirectories: []string{allowedDirectory}},
+			{Root: allowedDirectory, AllowDirectories: []string{nestedDirectory}},
+		},
+	}}
+	for _, tc := range []struct {
+		name    string
+		path    string
+		allowed bool
+	}{
+		{"nested", filepath.Join(nestedDirectory, "created.txt"), true},
+		{"outer-only", filepath.Join(allowedDirectory, "created.txt"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := runProfile(t, policy, "/usr/bin/touch", tc.path); (err == nil) != tc.allowed {
+				t.Fatalf("allowed=%v, error=%v", tc.allowed, err)
+			}
+		})
+	}
+}
+
 func TestScopedDirectoryPermissions(t *testing.T) {
 	t.Parallel()
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -167,7 +201,7 @@ func TestScopedDirectoryPermissions(t *testing.T) {
 		}
 	}
 	policy := model.Policy{Seatbelt: model.SeatbeltPolicy{DefaultAction: model.SeatbeltDefaultAllow}, Filesystem: model.FilesystemPolicy{
-		WriteAllow: []string{root},
+		WriteAllow: []string{allowedDirectory},
 		WriteDeny:  []string{blockedFile},
 		ReadMasks:  []model.FileMask{{Root: root, AllowDirectories: []string{allowedDirectory}}},
 		WriteMasks: []model.FileMask{{Root: root, AllowDirectories: []string{allowedDirectory}}},
@@ -183,6 +217,7 @@ func TestScopedDirectoryPermissions(t *testing.T) {
 		{"write-child", []string{"/bin/sh", "-c", "printf updated > \"$1\"", "sh", allowedFile}, true},
 		{"write-hard-deny", []string{"/bin/sh", "-c", "printf updated > \"$1\"", "sh", blockedFile}, false},
 		{"create-child", []string{"/usr/bin/touch", filepath.Join(allowedDirectory, "created.txt")}, true},
+		{"mkdir-child", []string{"/bin/mkdir", filepath.Join(allowedDirectory, "created-directory")}, true},
 		{"write-sibling", []string{"/bin/sh", "-c", "printf updated > \"$1\"", "sh", siblingFile}, false},
 		{"create-sibling", []string{"/usr/bin/touch", filepath.Join(siblingDirectory, "created.txt")}, false},
 	} {

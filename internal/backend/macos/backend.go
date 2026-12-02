@@ -121,10 +121,8 @@ func buildProfile(policy model.Policy, cwd string, managedProxyPort int) (string
 	sb.WriteString("(allow process*)\n")
 	sb.WriteString("(allow sysctl-read)\n")
 	writeReadAllowRule(&sb, readDeny, readMasks)
-	writeScopedDirectoryReplacementDenies(&sb, readMasks, "file-read-data")
 	writeExactFileReadMetadataRules(&sb, readDeny, readMasks)
 	writeExactFileWriteReadMetadataRules(&sb, writeAllow, writeDeny, readDeny, writeMasks)
-	writeScopedDirectoryReplacementDenies(&sb, writeMasks, "file-write*")
 	sb.WriteString("(allow file-write-data (literal \"/dev/null\"))\n")
 	for _, path := range writeAllow {
 		writePathAllowRule(&sb, "file-write*", path, writeDeny, writeMasks)
@@ -271,30 +269,23 @@ func writePathAllowMatcher(sb *strings.Builder, operation string, matcher string
 	sb.WriteString(sbplString(path))
 	sb.WriteString(")")
 	writePathExclusions(sb, exclusions)
-	writeMaskExclusions(sb, masks)
+	writeMaskDirectoryAccessConditions(sb, masks)
 	sb.WriteString("))\n")
 }
 
 func writeExactFileWriteRules(sb *strings.Builder, writeAllow []string, writeDeny []string, masks []resolvedFileMask) {
+	seen := map[string]struct{}{}
 	for _, mask := range masks {
 		for _, path := range mask.allowFiles {
-			if !isAllowedPath(writeAllow, path) {
-				continue
-			}
-			sb.WriteString("(allow file-write-data (require-all")
-			writeExactRegularFileCondition(sb, path)
-			writePathExclusions(sb, writeDeny)
-			writeMaskAccessConditions(sb, masks)
-			sb.WriteString("))\n")
-		}
-		for _, path := range mask.allowDirectories {
 			if !isAllowedPath(writeAllow, path) || isAllowedPath(writeDeny, path) || !allowedByAllMasks(path, masks) {
 				continue
 			}
-			sb.WriteString("(allow file-write* (require-all (require-any")
-			writeExactDirectoryCondition(sb, path)
-			writeDirectorySubpathCondition(sb, path)
-			sb.WriteString(")")
+			if _, ok := seen[path]; ok {
+				continue
+			}
+			seen[path] = struct{}{}
+			sb.WriteString("(allow file-write-data (require-all")
+			writeExactRegularFileCondition(sb, path)
 			writePathExclusions(sb, writeDeny)
 			writeMaskAccessConditions(sb, masks)
 			sb.WriteString("))\n")
@@ -317,35 +308,18 @@ func writeExactRegularFileCondition(sb *strings.Builder, path string) {
 	sb.WriteString(") (vnode-type REGULAR-FILE))")
 }
 
-// A directory scope remains a directory scope if the approved object changes
-// after profile creation. A replacement regular file must never inherit access
-// through the directory's subpath rule.
-func writeScopedDirectoryReplacementDenies(sb *strings.Builder, masks []resolvedFileMask, operation string) {
-	seen := map[string]struct{}{}
-	for _, mask := range masks {
-		for _, path := range mask.allowDirectories {
-			if _, ok := seen[path]; ok {
-				continue
-			}
-			seen[path] = struct{}{}
-			sb.WriteString("(deny ")
-			sb.WriteString(operation)
-			writeExactRegularFileCondition(sb, path)
-			sb.WriteString(")\n")
-		}
-	}
-}
-
 func writeExactDirectoryCondition(sb *strings.Builder, path string) {
 	sb.WriteString(" (require-all (literal ")
 	sb.WriteString(sbplString(path))
 	sb.WriteString(") (vnode-type DIRECTORY))")
 }
 
-func writeDirectorySubpathCondition(sb *strings.Builder, path string) {
-	sb.WriteString(" (subpath ")
+func writeStrictDirectoryDescendantCondition(sb *strings.Builder, path string) {
+	sb.WriteString(" (require-all (subpath ")
 	sb.WriteString(sbplString(path))
-	sb.WriteString(")")
+	sb.WriteString(") (require-not (literal ")
+	sb.WriteString(sbplString(path))
+	sb.WriteString(")))")
 }
 
 func supportsExactFilePermissions() bool {
@@ -412,7 +386,7 @@ func writeAncestorReadMetadataRules(sb *strings.Builder, seen map[string]struct{
 
 func allowedByAllMasks(path string, masks []resolvedFileMask) bool {
 	for _, mask := range masks {
-		if mask.root == path || !isDescendant(mask.root, path) {
+		if path != mask.root && !isDescendant(mask.root, path) {
 			continue
 		}
 		if slices.Contains(mask.allowFiles, path) || isAllowedPath(mask.allowDirectories, path) {
@@ -434,15 +408,23 @@ func writeMaskAccessConditions(sb *strings.Builder, masks []resolvedFileMask) {
 		}
 		for _, path := range mask.allowDirectories {
 			writeExactDirectoryCondition(sb, path)
-			writeDirectorySubpathCondition(sb, path)
+			writeStrictDirectoryDescendantCondition(sb, path)
 		}
 		sb.WriteString(")")
 	}
 }
 
-func writeMaskExclusions(sb *strings.Builder, masks []resolvedFileMask) {
+func writeMaskDirectoryAccessConditions(sb *strings.Builder, masks []resolvedFileMask) {
 	for _, mask := range masks {
+		sb.WriteString(" (require-any")
+		sb.WriteString(" (require-all")
 		writePathExclusions(sb, []string{mask.root})
+		sb.WriteString(")")
+		for _, path := range mask.allowDirectories {
+			writeExactDirectoryCondition(sb, path)
+			writeStrictDirectoryDescendantCondition(sb, path)
+		}
+		sb.WriteString(")")
 	}
 }
 
