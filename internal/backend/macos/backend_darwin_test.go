@@ -181,6 +181,50 @@ func TestScopedDirectoryPermissionsIntersectNestedMasks(t *testing.T) {
 	}
 }
 
+func TestWriteOnlyScopedDirectoryPermissions(t *testing.T) {
+	t.Parallel()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowedDirectory := filepath.Join(root, "allowed")
+	siblingDirectory := filepath.Join(root, "sibling")
+	siblingFile := filepath.Join(siblingDirectory, "entry.txt")
+	if err := os.MkdirAll(allowedDirectory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(siblingDirectory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(siblingFile, []byte("sibling"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy := model.Policy{Seatbelt: model.SeatbeltPolicy{DefaultAction: model.SeatbeltDefaultAllow}, Filesystem: model.FilesystemPolicy{
+		WriteAllow: []string{allowedDirectory},
+		ReadMasks:  []model.FileMask{{Root: root}},
+		WriteMasks: []model.FileMask{{Root: root, AllowDirectories: []string{allowedDirectory}}},
+	}}
+	for _, tc := range []struct {
+		name    string
+		argv    []string
+		allowed bool
+	}{
+		{"touch", []string{"/usr/bin/touch", filepath.Join(allowedDirectory, "created.txt")}, true},
+		{"mkdir", []string{"/bin/mkdir", filepath.Join(allowedDirectory, "created-directory")}, true},
+		{"metadata-child", []string{"/usr/bin/stat", "-f", "%z", filepath.Join(allowedDirectory, "created.txt")}, true},
+		{"metadata-sibling", []string{"/usr/bin/stat", "-f", "%z", siblingFile}, false},
+		{"content-read", []string{"/bin/cat", filepath.Join(allowedDirectory, "created.txt")}, false},
+		{"directory-enumeration", []string{"/bin/ls", allowedDirectory}, false},
+		{"sibling-write", []string{"/usr/bin/touch", filepath.Join(siblingDirectory, "created.txt")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := runProfile(t, policy, tc.argv...); (err == nil) != tc.allowed {
+				t.Fatalf("allowed=%v, error=%v", tc.allowed, err)
+			}
+		})
+	}
+}
+
 func TestScopedDirectoryPermissions(t *testing.T) {
 	t.Parallel()
 	root, err := filepath.EvalSymlinks(t.TempDir())

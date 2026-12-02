@@ -121,6 +121,7 @@ func buildProfile(policy model.Policy, cwd string, managedProxyPort int) (string
 	sb.WriteString("(allow process*)\n")
 	sb.WriteString("(allow sysctl-read)\n")
 	writeReadAllowRule(&sb, readDeny, readMasks)
+	writeScopedDirectoryWriteMetadataRules(&sb, writeAllow, writeDeny, readDeny, writeMasks)
 	writeExactFileReadMetadataRules(&sb, readDeny, readMasks)
 	writeExactFileWriteReadMetadataRules(&sb, writeAllow, writeDeny, readDeny, writeMasks)
 	sb.WriteString("(allow file-write-data (literal \"/dev/null\"))\n")
@@ -293,6 +294,35 @@ func writeExactFileWriteRules(sb *strings.Builder, writeAllow []string, writeDen
 	}
 }
 
+// A metadata grant is required for normal write workflows such as touch. It
+// remains bounded by the original write scope and the same directory masks as
+// file-write*, so it cannot read file content or enumerate a masked directory.
+func writeScopedDirectoryWriteMetadataRules(sb *strings.Builder, writeAllow, writeDeny, readDeny []string, masks []resolvedFileMask) {
+	hasDirectories := slices.ContainsFunc(masks, func(mask resolvedFileMask) bool {
+		return len(mask.allowDirectories) != 0
+	})
+	if !hasDirectories {
+		return
+	}
+	for _, path := range writeAllow {
+		writeScopedDirectoryWriteMetadataRule(sb, "literal", path, writeDeny, readDeny, masks)
+		writeScopedDirectoryWriteMetadataRule(sb, "subpath", path, writeDeny, readDeny, masks)
+	}
+}
+
+func writeScopedDirectoryWriteMetadataRule(sb *strings.Builder, matcher, path string, writeDeny, readDeny []string, masks []resolvedFileMask) {
+	sb.WriteString("(allow file-read-metadata (require-all (")
+	sb.WriteString(matcher)
+	sb.WriteString(" ")
+	sb.WriteString(sbplString(path))
+	sb.WriteString(")")
+	writePathExclusions(sb, writeDeny)
+	writePathExclusions(sb, readDeny)
+	writeDirectoryScopeConditions(sb, masks)
+	writeMaskDirectoryAccessConditions(sb, masks)
+	sb.WriteString("))\n")
+}
+
 func isAllowedPath(roots []string, path string) bool {
 	for _, root := range roots {
 		if root == path || isDescendant(root, path) {
@@ -426,6 +456,20 @@ func writeMaskDirectoryAccessConditions(sb *strings.Builder, masks []resolvedFil
 		}
 		sb.WriteString(")")
 	}
+}
+
+// Write-only metadata is only needed below an approved directory. Paths that
+// merely fall outside another mask keep their ordinary write behavior but do
+// not gain read metadata through this special rule.
+func writeDirectoryScopeConditions(sb *strings.Builder, masks []resolvedFileMask) {
+	sb.WriteString(" (require-any")
+	for _, mask := range masks {
+		for _, path := range mask.allowDirectories {
+			writeExactDirectoryCondition(sb, path)
+			writeStrictDirectoryDescendantCondition(sb, path)
+		}
+	}
+	sb.WriteString(")")
 }
 
 func writePathExclusions(sb *strings.Builder, paths []string) {
