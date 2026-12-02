@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -92,6 +93,177 @@ func TestResourceFences(t *testing.T) {
 	policy.Network.Mode = model.NetworkOpen
 	if err := runProfile(t, policy, argv...); err != nil {
 		t.Fatalf("open connection failed: %v", err)
+	}
+}
+
+func TestExactFilePermissions(t *testing.T) {
+	t.Parallel()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := filepath.Join(root, "allowed.txt")
+	sibling := filepath.Join(root, "sibling.txt")
+	nestedDir := filepath.Join(root, "nested")
+	nested := filepath.Join(nestedDir, "nested.txt")
+	for path, content := range map[string]string{allowed: "original", sibling: "sibling", nested: "nested"} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy := model.Policy{Seatbelt: model.SeatbeltPolicy{DefaultAction: model.SeatbeltDefaultAllow}, Filesystem: model.FilesystemPolicy{
+		WriteAllow: []string{root},
+		ReadMasks:  []model.FileMask{{Root: root, AllowFiles: []string{allowed}}},
+		WriteMasks: []model.FileMask{{Root: root, AllowFiles: []string{allowed}}},
+	}}
+	for _, tc := range []struct {
+		name    string
+		argv    []string
+		allowed bool
+	}{
+		{"read-allowed", []string{"/bin/cat", allowed}, true},
+		{"read-sibling", []string{"/bin/cat", sibling}, false},
+		{"read-child", []string{"/bin/cat", nested}, false},
+		{"write-content", []string{"/bin/sh", "-c", "printf updated > \"$1\"", "sh", allowed}, true},
+		{"write-create-sibling", []string{"/usr/bin/touch", filepath.Join(root, "created.txt")}, false},
+		{"write-remove-allowed", []string{"/bin/rm", allowed}, false},
+		{"write-rename-allowed", []string{"/bin/mv", allowed, filepath.Join(root, "moved.txt")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := runProfile(t, policy, tc.argv...); (err == nil) != tc.allowed {
+				t.Fatalf("allowed=%v, error=%v", tc.allowed, err)
+			}
+		})
+	}
+	content, err := os.ReadFile(allowed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "updated" {
+		t.Fatalf("allowed file content = %q", content)
+	}
+}
+
+func TestCapabilityReportsExactFilePermissions(t *testing.T) {
+	report := New().Check(context.Background())
+	if !report.Available {
+		t.Skipf("Seatbelt is unavailable: %v", report.Missing)
+	}
+	if !report.ExactFilePermissions {
+		t.Fatalf("exact-file capability probe failed: %+v", report)
+	}
+}
+
+func TestExactFilePermissionsHardDenyAndNestedMasks(t *testing.T) {
+	t.Parallel()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(root, "child")
+	outerAllowed := filepath.Join(root, "outer.txt")
+	innerAllowed := filepath.Join(child, "inner.txt")
+	for _, path := range []string{outerAllowed, innerAllowed} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy := model.Policy{Seatbelt: model.SeatbeltPolicy{DefaultAction: model.SeatbeltDefaultAllow}, Filesystem: model.FilesystemPolicy{
+		ReadDeny: []string{outerAllowed},
+		ReadMasks: []model.FileMask{
+			{Root: root, AllowFiles: []string{outerAllowed, innerAllowed}},
+			{Root: child, AllowFiles: []string{innerAllowed}},
+		},
+	}}
+	for _, tc := range []struct {
+		name    string
+		path    string
+		allowed bool
+	}{
+		{"hard-deny-wins", outerAllowed, false},
+		{"nested-allow-list-intersection", innerAllowed, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := runProfile(t, policy, "/bin/cat", tc.path); (err == nil) != tc.allowed {
+				t.Fatalf("allowed=%v, error=%v", tc.allowed, err)
+			}
+		})
+	}
+}
+
+func TestExactFilePermissionsRejectsNonCanonicalTargets(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	allowed := filepath.Join(root, "allowed.txt")
+	if err := os.WriteFile(allowed, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "allowed-link.txt")
+	if err := os.Symlink(allowed, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	policy := model.Policy{Filesystem: model.FilesystemPolicy{ReadMasks: []model.FileMask{{Root: root, AllowFiles: []string{link}}}}}
+	if _, err := buildProfile(policy, root, 0); err == nil {
+		t.Fatal("symlink allow file unexpectedly accepted")
+	}
+}
+
+func TestExactFilePermissionsRejectsTargetReplacement(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "allowed.txt")
+	secret := filepath.Join(filepath.Dir(root), "secret.txt")
+	for path, content := range map[string]string{target: "allowed", secret: "secret"} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy := model.Policy{Filesystem: model.FilesystemPolicy{ReadMasks: []model.FileMask{{Root: root, AllowFiles: []string{target}}}}}
+	profile, err := buildProfile(policy, root, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, target); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	output, err := exec.Command(sandboxExecPath, "-p", profile, "/bin/cat", target).CombinedOutput()
+	if err == nil || strings.Contains(string(output), "secret") {
+		t.Fatalf("replaced symlink escaped exact-file policy: error=%v output=%q", err, output)
+	}
+
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("allowed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	profile, err = buildProfile(policy, root, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "hidden.txt"), []byte("hidden"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output, err = exec.Command(sandboxExecPath, "-p", profile, "/bin/ls", target).CombinedOutput()
+	if err == nil || strings.Contains(string(output), "hidden.txt") {
+		t.Fatalf("replaced directory escaped exact-file policy: error=%v output=%q", err, output)
 	}
 }
 

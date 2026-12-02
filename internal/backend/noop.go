@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 
 	"github.com/iFurySt/sandbox-local/internal/model"
@@ -33,6 +34,9 @@ func (b noopBackend) Check(context.Context) model.CapabilityReport {
 }
 
 func (b noopBackend) Prepare(_ context.Context, req model.Request) (model.PreparedCommand, model.Cleanup, error) {
+	if req.Policy.RequiresExactFilePermissions() {
+		return model.PreparedCommand{}, nil, fmt.Errorf("backend %q does not support exact file permissions", b.Name())
+	}
 	return model.PreparedCommand{
 		Backend:  b.Name(),
 		Platform: b.Platform(),

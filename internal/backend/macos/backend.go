@@ -4,13 +4,21 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/iFurySt/sandbox-local/internal/fsx"
 	"github.com/iFurySt/sandbox-local/internal/model"
 )
 
 const sandboxExecPath = "/usr/bin/sandbox-exec"
+
+var exactFilePermissionsSupported = sync.OnceValue(func() bool {
+	profile := "(version 1)\n(allow default)\n(allow file-read* (vnode-type REGULAR-FILE))\n"
+	return exec.Command(sandboxExecPath, "-p", profile, "/usr/bin/true").Run() == nil
+})
 
 type Backend struct{}
 
@@ -38,6 +46,10 @@ func (b Backend) Check(context.Context) model.CapabilityReport {
 		report.Available = false
 		report.Sandboxed = false
 		report.Missing = append(report.Missing, sandboxExecPath)
+	} else if supportsExactFilePermissions() {
+		report.ExactFilePermissions = true
+	} else {
+		report.Notes = append(report.Notes, "Seatbelt vnode-type REGULAR-FILE filter is unavailable")
 	}
 	return report
 }
@@ -89,6 +101,14 @@ func buildProfile(policy model.Policy, cwd string, managedProxyPort int) (string
 	if err != nil {
 		return "", err
 	}
+	readMasks, err := resolveFileMasks(policy.Filesystem.ReadMasks, cwd)
+	if err != nil {
+		return "", err
+	}
+	writeMasks, err := resolveFileMasks(policy.Filesystem.WriteMasks, cwd)
+	if err != nil {
+		return "", err
+	}
 	var sb strings.Builder
 	sb.WriteString("(version 1)\n")
 	if policy.Seatbelt.DefaultAction == model.SeatbeltDefaultAllow {
@@ -99,11 +119,13 @@ func buildProfile(policy model.Policy, cwd string, managedProxyPort int) (string
 	}
 	sb.WriteString("(allow process*)\n")
 	sb.WriteString("(allow sysctl-read)\n")
-	writeReadAllowRule(&sb, readDeny)
+	writeReadAllowRule(&sb, readDeny, readMasks)
+	writeExactFileReadMetadataRules(&sb, readDeny, readMasks)
 	sb.WriteString("(allow file-write-data (literal \"/dev/null\"))\n")
 	for _, path := range writeAllow {
-		writePathAllowRule(&sb, "file-write*", path, writeDeny)
+		writePathAllowRule(&sb, "file-write*", path, writeDeny, writeMasks)
 	}
+	writeExactFileWriteRules(&sb, writeAllow, writeDeny, writeMasks)
 	switch policy.Network.Mode {
 	case "", model.NetworkOffline:
 	case model.NetworkAllowlist:
@@ -119,22 +141,108 @@ func buildProfile(policy model.Policy, cwd string, managedProxyPort int) (string
 	return sb.String(), nil
 }
 
-func writeReadAllowRule(sb *strings.Builder, readDeny []string) {
+type resolvedFileMask struct {
+	root       string
+	allowFiles []string
+}
+
+func resolveFileMasks(masks []model.FileMask, cwd string) ([]resolvedFileMask, error) {
+	resolved := make([]resolvedFileMask, 0, len(masks))
+	for _, mask := range masks {
+		root, err := canonicalExistingDirectory(mask.Root, cwd)
+		if err != nil {
+			return nil, fmt.Errorf("file mask root %q: %w", mask.Root, err)
+		}
+		files := make([]string, 0, len(mask.AllowFiles))
+		for _, file := range mask.AllowFiles {
+			canonical, err := canonicalExistingRegularFile(file, cwd)
+			if err != nil {
+				return nil, fmt.Errorf("file mask allow file %q: %w", file, err)
+			}
+			if !isDescendant(root, canonical) {
+				return nil, fmt.Errorf("file mask allow file %q is outside root %q", file, mask.Root)
+			}
+			files = append(files, canonical)
+		}
+		resolved = append(resolved, resolvedFileMask{root: root, allowFiles: fsx.Dedup(files)})
+	}
+	return resolved, nil
+}
+
+func canonicalExistingDirectory(path string, cwd string) (string, error) {
+	canonical, info, err := canonicalExistingPath(path, cwd)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("must be a directory")
+	}
+	return canonical, nil
+}
+
+func canonicalExistingRegularFile(path string, cwd string) (string, error) {
+	canonical, info, err := canonicalExistingPath(path, cwd)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("must be a regular file")
+	}
+	return canonical, nil
+}
+
+func canonicalExistingPath(path string, cwd string) (string, os.FileInfo, error) {
+	if path == "" {
+		return "", nil, fmt.Errorf("must not be empty")
+	}
+	expanded := fsx.Expand(path)
+	if !filepath.IsAbs(expanded) {
+		expanded = filepath.Join(cwd, expanded)
+	}
+	abs, err := filepath.Abs(expanded)
+	if err != nil {
+		return "", nil, err
+	}
+	abs = filepath.Clean(abs)
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return "", nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", nil, fmt.Errorf("must not be a symlink")
+	}
+	canonical, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", nil, err
+	}
+	if canonical != abs {
+		return "", nil, fmt.Errorf("must be canonical without symlink ancestors")
+	}
+	return canonical, info, nil
+}
+
+func isDescendant(root string, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func writeReadAllowRule(sb *strings.Builder, readDeny []string, masks []resolvedFileMask) {
 	sb.WriteString("(allow file-read*")
-	if len(readDeny) > 0 {
+	if len(readDeny) > 0 || len(masks) > 0 {
 		sb.WriteString(" (require-all")
 		writePathExclusions(sb, readDeny)
+		writeMaskAccessConditions(sb, masks)
 		sb.WriteString(")")
 	}
 	sb.WriteString(")\n")
 }
 
-func writePathAllowRule(sb *strings.Builder, operation string, path string, exclusions []string) {
-	writePathAllowMatcher(sb, operation, "literal", path, exclusions)
-	writePathAllowMatcher(sb, operation, "subpath", path, exclusions)
+func writePathAllowRule(sb *strings.Builder, operation string, path string, exclusions []string, masks []resolvedFileMask) {
+	writePathAllowMatcher(sb, operation, "literal", path, exclusions, masks)
+	writePathAllowMatcher(sb, operation, "subpath", path, exclusions, masks)
 }
 
-func writePathAllowMatcher(sb *strings.Builder, operation string, matcher string, path string, exclusions []string) {
+func writePathAllowMatcher(sb *strings.Builder, operation string, matcher string, path string, exclusions []string, masks []resolvedFileMask) {
 	sb.WriteString("(allow ")
 	sb.WriteString(operation)
 	sb.WriteString(" (require-all (")
@@ -143,7 +251,85 @@ func writePathAllowMatcher(sb *strings.Builder, operation string, matcher string
 	sb.WriteString(sbplString(path))
 	sb.WriteString(")")
 	writePathExclusions(sb, exclusions)
+	writeMaskExclusions(sb, masks)
 	sb.WriteString("))\n")
+}
+
+func writeExactFileWriteRules(sb *strings.Builder, writeAllow []string, writeDeny []string, masks []resolvedFileMask) {
+	for _, mask := range masks {
+		for _, path := range mask.allowFiles {
+			if !isAllowedPath(writeAllow, path) {
+				continue
+			}
+			sb.WriteString("(allow file-write-data (require-all")
+			writeExactRegularFileCondition(sb, path)
+			writePathExclusions(sb, writeDeny)
+			writeMaskAccessConditions(sb, masks)
+			sb.WriteString("))\n")
+		}
+	}
+}
+
+func isAllowedPath(roots []string, path string) bool {
+	for _, root := range roots {
+		if root == path || isDescendant(root, path) {
+			return true
+		}
+	}
+	return false
+}
+
+func writeExactRegularFileCondition(sb *strings.Builder, path string) {
+	sb.WriteString(" (require-all (literal ")
+	sb.WriteString(sbplString(path))
+	sb.WriteString(") (vnode-type REGULAR-FILE))")
+}
+
+func supportsExactFilePermissions() bool {
+	return exactFilePermissionsSupported()
+}
+
+func writeExactFileReadMetadataRules(sb *strings.Builder, readDeny []string, masks []resolvedFileMask) {
+	seen := map[string]struct{}{}
+	for _, mask := range masks {
+		for _, file := range mask.allowFiles {
+			if isAllowedPath(readDeny, file) {
+				continue
+			}
+			for path := filepath.Dir(file); ; path = filepath.Dir(path) {
+				if !isAllowedPath(readDeny, path) {
+					if _, ok := seen[path]; !ok {
+						seen[path] = struct{}{}
+						sb.WriteString("(allow file-read-metadata (require-all (literal ")
+						sb.WriteString(sbplString(path))
+						sb.WriteString(") (vnode-type DIRECTORY)))\n")
+					}
+				}
+				if path == mask.root || path == filepath.Dir(path) {
+					break
+				}
+			}
+		}
+	}
+}
+
+func writeMaskAccessConditions(sb *strings.Builder, masks []resolvedFileMask) {
+	for _, mask := range masks {
+		sb.WriteString(" (require-any")
+		sb.WriteString(" (require-all")
+		writePathExclusions(sb, []string{mask.root})
+		sb.WriteString(")")
+		for _, path := range mask.allowFiles {
+			writeExactRegularFileCondition(sb, path)
+		}
+		sb.WriteString(")")
+	}
+}
+
+func writeMaskExclusions(sb *strings.Builder, masks []resolvedFileMask) {
+	for _, mask := range masks {
+		writePathExclusions(sb, []string{mask.root})
+	}
 }
 
 func writePathExclusions(sb *strings.Builder, paths []string) {

@@ -90,6 +90,17 @@ func (m *Manager) Prepare(ctx context.Context, req model.Request) (plan model.Pl
 			BackendPreference: m.opts.BackendPreference,
 		}, err
 	}
+	if req.Policy.RequiresExactFilePermissions() && !report.ExactFilePermissions {
+		return model.Plan{
+			Backend:           selected.Name(),
+			Platform:          selected.Platform(),
+			Cwd:               req.Cwd,
+			CapabilityReport:  report,
+			EffectivePolicy:   summarizePolicy(req.Policy),
+			Enforcement:       m.opts.Enforcement,
+			BackendPreference: m.opts.BackendPreference,
+		}, fmt.Errorf("backend %q does not support exact file permissions", selected.Name())
+	}
 	networkCleanup, err := m.prepareManagedNetwork(ctx, &req, report)
 	if err != nil {
 		return model.Plan{

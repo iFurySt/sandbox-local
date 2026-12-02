@@ -43,6 +43,9 @@ func (b Backend) Check(context.Context) model.CapabilityReport {
 }
 
 func (b Backend) Prepare(_ context.Context, req model.Request) (model.PreparedCommand, model.Cleanup, error) {
+	if req.Policy.RequiresExactFilePermissions() {
+		return model.PreparedCommand{}, nil, fmt.Errorf("backend %q does not support exact file permissions", b.Name())
+	}
 	if len(req.Command) == 0 {
 		return model.PreparedCommand{}, nil, fmt.Errorf("command is required")
 	}

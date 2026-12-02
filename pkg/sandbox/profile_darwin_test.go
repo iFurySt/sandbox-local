@@ -50,6 +50,41 @@ func TestSeatbeltInlineProfileEnforcesSpecialCharacterPath(t *testing.T) {
 	}
 }
 
+func TestSeatbeltExactFilePolicy(t *testing.T) {
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := filepath.Join(workspace, "allowed.txt")
+	denied := filepath.Join(workspace, "denied.txt")
+	for path, content := range map[string]string{allowed: "allowed", denied: "denied"} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manager, err := NewManager(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	policy := Policy{Filesystem: FilesystemPolicy{ReadMasks: []FileMask{{Root: workspace, AllowFiles: []string{allowed}}}}}
+	for _, tc := range []struct {
+		name    string
+		path    string
+		allowed bool
+	}{
+		{"allowed", allowed, true},
+		{"sibling", denied, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := manager.Run(context.Background(), Request{Command: []string{"/bin/cat", tc.path}, Cwd: workspace, Policy: policy})
+			if err != nil || result == nil || (result.ExitCode == 0) != tc.allowed {
+				t.Fatalf("result=%+v error=%v", result, err)
+			}
+		})
+	}
+}
+
 func TestSeatbeltInlineProfileLifecycle(t *testing.T) {
 	workspace := t.TempDir()
 	manager, err := NewManager(Options{})

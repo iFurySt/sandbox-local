@@ -76,6 +76,20 @@ type FilesystemPolicy struct {
 	ReadAllow  []string
 	WriteAllow []string
 	WriteDeny  []string
+	ReadMasks  []FileMask
+	WriteMasks []FileMask
+}
+
+// FileMask restricts access inside Root to the already-existing regular files
+// listed in AllowFiles. Backends must reject this policy when they cannot
+// enforce exact-file permissions.
+type FileMask struct {
+	Root       string
+	AllowFiles []string
+}
+
+func (p Policy) RequiresExactFilePermissions() bool {
+	return len(p.Filesystem.ReadMasks) > 0 || len(p.Filesystem.WriteMasks) > 0
 }
 
 type NetworkPolicy struct {
@@ -140,14 +154,15 @@ type PreparedCommand struct {
 }
 
 type CapabilityReport struct {
-	Backend      string   `json:"backend"`
-	Platform     string   `json:"platform"`
-	Available    bool     `json:"available"`
-	Sandboxed    bool     `json:"sandboxed"`
-	NetworkModes []string `json:"network_modes"`
-	Missing      []string `json:"missing,omitempty"`
-	Warnings     []string `json:"warnings,omitempty"`
-	Notes        []string `json:"notes,omitempty"`
+	Backend              string   `json:"backend"`
+	Platform             string   `json:"platform"`
+	Available            bool     `json:"available"`
+	Sandboxed            bool     `json:"sandboxed"`
+	ExactFilePermissions bool     `json:"exact_file_permissions"`
+	NetworkModes         []string `json:"network_modes"`
+	Missing              []string `json:"missing,omitempty"`
+	Warnings             []string `json:"warnings,omitempty"`
+	Notes                []string `json:"notes,omitempty"`
 }
 
 type SetupReport struct {

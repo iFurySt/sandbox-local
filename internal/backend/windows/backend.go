@@ -170,6 +170,9 @@ func (b Backend) Setup(ctx context.Context) (model.SetupReport, error) {
 }
 
 func (b Backend) Prepare(ctx context.Context, req model.Request) (model.PreparedCommand, model.Cleanup, error) {
+	if req.Policy.RequiresExactFilePermissions() {
+		return model.PreparedCommand{}, nil, fmt.Errorf("backend %q does not support exact file permissions", b.Name())
+	}
 	if b.standardUser {
 		return prepareAppContainer(ctx, req)
 	}

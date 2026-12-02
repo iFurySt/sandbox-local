@@ -424,7 +424,14 @@ func buildPolicy(opts runOptions) (model.Policy, string, error) {
 
 func toPublicPolicy(policy model.Policy) sandbox.Policy {
 	return sandbox.Policy{
-		Filesystem: sandbox.FilesystemPolicy(policy.Filesystem),
+		Filesystem: sandbox.FilesystemPolicy{
+			ReadDeny:   policy.Filesystem.ReadDeny,
+			ReadAllow:  policy.Filesystem.ReadAllow,
+			WriteAllow: policy.Filesystem.WriteAllow,
+			WriteDeny:  policy.Filesystem.WriteDeny,
+			ReadMasks:  toPublicFileMasks(policy.Filesystem.ReadMasks),
+			WriteMasks: toPublicFileMasks(policy.Filesystem.WriteMasks),
+		},
 		Network: sandbox.NetworkPolicy{
 			Mode:  sandbox.NetworkMode(policy.Network.Mode),
 			Allow: policy.Network.Allow,
@@ -433,6 +440,17 @@ func toPublicPolicy(policy model.Policy) sandbox.Policy {
 		Process:  sandbox.ProcessPolicy(policy.Process),
 		Seatbelt: sandbox.SeatbeltPolicy{DefaultAction: sandbox.SeatbeltDefaultAction(policy.Seatbelt.DefaultAction)},
 	}
+}
+
+func toPublicFileMasks(masks []model.FileMask) []sandbox.FileMask {
+	if len(masks) == 0 {
+		return nil
+	}
+	out := make([]sandbox.FileMask, len(masks))
+	for i, mask := range masks {
+		out[i] = sandbox.FileMask{Root: mask.Root, AllowFiles: append([]string(nil), mask.AllowFiles...)}
+	}
+	return out
 }
 
 func writeJSON(out io.Writer, value any) error {

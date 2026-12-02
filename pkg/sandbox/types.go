@@ -76,6 +76,13 @@ type FilesystemPolicy struct {
 	ReadAllow  []string
 	WriteAllow []string
 	WriteDeny  []string
+	ReadMasks  []FileMask
+	WriteMasks []FileMask
+}
+
+type FileMask struct {
+	Root       string
+	AllowFiles []string
 }
 
 type NetworkPolicy struct {
@@ -172,7 +179,14 @@ func toModelRequest(req Request) model.Request {
 		Cwd:     req.Cwd,
 		Env:     req.Env,
 		Policy: model.Policy{
-			Filesystem: model.FilesystemPolicy(req.Policy.Filesystem),
+			Filesystem: model.FilesystemPolicy{
+				ReadDeny:   req.Policy.Filesystem.ReadDeny,
+				ReadAllow:  req.Policy.Filesystem.ReadAllow,
+				WriteAllow: req.Policy.Filesystem.WriteAllow,
+				WriteDeny:  req.Policy.Filesystem.WriteDeny,
+				ReadMasks:  toModelFileMasks(req.Policy.Filesystem.ReadMasks),
+				WriteMasks: toModelFileMasks(req.Policy.Filesystem.WriteMasks),
+			},
 			Network: model.NetworkPolicy{
 				Mode:  model.NetworkMode(req.Policy.Network.Mode),
 				Allow: req.Policy.Network.Allow,
@@ -183,6 +197,17 @@ func toModelRequest(req Request) model.Request {
 		},
 		Stdio: model.Stdio(req.Stdio),
 	}
+}
+
+func toModelFileMasks(masks []FileMask) []model.FileMask {
+	if len(masks) == 0 {
+		return nil
+	}
+	out := make([]model.FileMask, len(masks))
+	for i, mask := range masks {
+		out[i] = model.FileMask{Root: mask.Root, AllowFiles: append([]string(nil), mask.AllowFiles...)}
+	}
+	return out
 }
 
 type eventSinkAdapter struct {
