@@ -197,6 +197,46 @@ func TestExactFilePermissionsHardDenyAndNestedMasks(t *testing.T) {
 	}
 }
 
+func TestExactFileWriteMetadataWithoutReadContent(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := filepath.Join(root, "allowed.txt")
+	sibling := filepath.Join(root, "sibling.txt")
+	for path, content := range map[string]string{allowed: "allowed", sibling: "sibling"} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy := model.Policy{Seatbelt: model.SeatbeltPolicy{DefaultAction: model.SeatbeltDefaultAllow}, Filesystem: model.FilesystemPolicy{
+		WriteAllow: []string{root},
+		ReadMasks:  []model.FileMask{{Root: root}},
+		WriteMasks: []model.FileMask{{Root: root, AllowFiles: []string{allowed}}},
+	}}
+	for _, tc := range []struct {
+		name    string
+		argv    []string
+		allowed bool
+	}{
+		{"metadata-allowed-file", []string{"/usr/bin/stat", "-f", "%z", allowed}, true},
+		{"metadata-sibling", []string{"/usr/bin/stat", "-f", "%z", sibling}, false},
+		{"content-allowed-file", []string{"/bin/cat", allowed}, false},
+		{"directory-enumeration", []string{"/bin/ls", root}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := runProfile(t, policy, tc.argv...); (err == nil) != tc.allowed {
+				t.Fatalf("allowed=%v, error=%v", tc.allowed, err)
+			}
+		})
+	}
+
+	policy.Filesystem.ReadDeny = []string{allowed}
+	if err := runProfile(t, policy, "/usr/bin/stat", "-f", "%z", allowed); err == nil {
+		t.Fatal("hard read deny did not override write metadata access")
+	}
+}
+
 func TestExactFilePermissionsRejectsNonCanonicalTargets(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()

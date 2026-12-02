@@ -121,6 +121,7 @@ func buildProfile(policy model.Policy, cwd string, managedProxyPort int) (string
 	sb.WriteString("(allow sysctl-read)\n")
 	writeReadAllowRule(&sb, readDeny, readMasks)
 	writeExactFileReadMetadataRules(&sb, readDeny, readMasks)
+	writeExactFileWriteReadMetadataRules(&sb, writeAllow, readDeny, writeMasks)
 	sb.WriteString("(allow file-write-data (literal \"/dev/null\"))\n")
 	for _, path := range writeAllow {
 		writePathAllowRule(&sb, "file-write*", path, writeDeny, writeMasks)
@@ -296,21 +297,52 @@ func writeExactFileReadMetadataRules(sb *strings.Builder, readDeny []string, mas
 			if isAllowedPath(readDeny, file) {
 				continue
 			}
-			for path := filepath.Dir(file); ; path = filepath.Dir(path) {
-				if !isAllowedPath(readDeny, path) {
-					if _, ok := seen[path]; !ok {
-						seen[path] = struct{}{}
-						sb.WriteString("(allow file-read-metadata (require-all (literal ")
-						sb.WriteString(sbplString(path))
-						sb.WriteString(") (vnode-type DIRECTORY)))\n")
-					}
-				}
-				if path == mask.root || path == filepath.Dir(path) {
-					break
-				}
-			}
+			writeAncestorReadMetadataRules(sb, seen, readDeny, mask.root, file)
 		}
 	}
+}
+
+func writeExactFileWriteReadMetadataRules(sb *strings.Builder, writeAllow []string, readDeny []string, masks []resolvedFileMask) {
+	seen := map[string]struct{}{}
+	for _, mask := range masks {
+		for _, file := range mask.allowFiles {
+			if !isAllowedPath(writeAllow, file) || isAllowedPath(readDeny, file) || !allowedByAllMasks(file, masks) {
+				continue
+			}
+			if _, ok := seen[file]; !ok {
+				seen[file] = struct{}{}
+				sb.WriteString("(allow file-read-metadata")
+				writeExactRegularFileCondition(sb, file)
+				sb.WriteString(")\n")
+			}
+			writeAncestorReadMetadataRules(sb, seen, readDeny, mask.root, file)
+		}
+	}
+}
+
+func writeAncestorReadMetadataRules(sb *strings.Builder, seen map[string]struct{}, readDeny []string, root string, file string) {
+	for path := filepath.Dir(file); ; path = filepath.Dir(path) {
+		if !isAllowedPath(readDeny, path) {
+			if _, ok := seen[path]; !ok {
+				seen[path] = struct{}{}
+				sb.WriteString("(allow file-read-metadata (require-all (literal ")
+				sb.WriteString(sbplString(path))
+				sb.WriteString(") (vnode-type DIRECTORY)))\n")
+			}
+		}
+		if path == root || path == filepath.Dir(path) {
+			break
+		}
+	}
+}
+
+func allowedByAllMasks(path string, masks []resolvedFileMask) bool {
+	for _, mask := range masks {
+		if (mask.root == path || isDescendant(mask.root, path)) && !isAllowedPath(mask.allowFiles, path) {
+			return false
+		}
+	}
+	return true
 }
 
 func writeMaskAccessConditions(sb *strings.Builder, masks []resolvedFileMask) {
