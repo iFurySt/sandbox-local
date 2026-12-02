@@ -78,40 +78,13 @@ func (m *Manager) Prepare(ctx context.Context, req model.Request) (plan model.Pl
 		return model.Plan{}, err
 	}
 	m.applyManagerOptions(&req)
-	selected, report, err := backend.Select(ctx, m.opts.BackendPreference, m.opts.Enforcement)
+	selected, report, err := m.selectRequestBackend(ctx, req)
 	if err != nil {
-		return model.Plan{
-			Backend:           report.Backend,
-			Platform:          report.Platform,
-			Cwd:               req.Cwd,
-			CapabilityReport:  report,
-			EffectivePolicy:   summarizePolicy(req.Policy),
-			Enforcement:       m.opts.Enforcement,
-			BackendPreference: m.opts.BackendPreference,
-		}, err
-	}
-	if req.Policy.RequiresExactFilePermissions() && !report.ExactFilePermissions {
-		return model.Plan{
-			Backend:           selected.Name(),
-			Platform:          selected.Platform(),
-			Cwd:               req.Cwd,
-			CapabilityReport:  report,
-			EffectivePolicy:   summarizePolicy(req.Policy),
-			Enforcement:       m.opts.Enforcement,
-			BackendPreference: m.opts.BackendPreference,
-		}, fmt.Errorf("backend %q does not support exact file permissions", selected.Name())
+		return m.failedPlan(req, selected, report), err
 	}
 	networkCleanup, err := m.prepareManagedNetwork(ctx, &req, report)
 	if err != nil {
-		return model.Plan{
-			Backend:           selected.Name(),
-			Platform:          selected.Platform(),
-			Cwd:               req.Cwd,
-			CapabilityReport:  report,
-			EffectivePolicy:   summarizePolicy(req.Policy),
-			Enforcement:       m.opts.Enforcement,
-			BackendPreference: m.opts.BackendPreference,
-		}, err
+		return m.failedPlan(req, selected, report), err
 	}
 	if networkCleanup != nil {
 		defer func() { planErr = errors.Join(planErr, networkCleanup(context.WithoutCancel(ctx))) }()
@@ -121,15 +94,7 @@ func (m *Manager) Prepare(ctx context.Context, req model.Request) (plan model.Pl
 		err = errors.Join(err, backendCleanup(context.WithoutCancel(ctx)))
 	}
 	if err != nil {
-		return model.Plan{
-			Backend:           selected.Name(),
-			Platform:          selected.Platform(),
-			Cwd:               req.Cwd,
-			CapabilityReport:  report,
-			EffectivePolicy:   summarizePolicy(req.Policy),
-			Enforcement:       m.opts.Enforcement,
-			BackendPreference: m.opts.BackendPreference,
-		}, err
+		return m.failedPlan(req, selected, report), err
 	}
 	return model.Plan{
 		Backend:           prepared.Backend,
@@ -158,7 +123,7 @@ func (m *Manager) Run(ctx context.Context, req model.Request) (result model.Resu
 	}
 	defer cancel()
 
-	selected, report, err := backend.Select(runCtx, m.opts.BackendPreference, m.opts.Enforcement)
+	selected, report, err := m.selectRequestBackend(runCtx, req)
 	if err != nil {
 		return model.Result{}, err
 	}
@@ -205,6 +170,37 @@ func (m *Manager) Run(ctx context.Context, req model.Request) (result model.Resu
 	}
 	m.emit(ctx, model.Event{Type: "process_exited", Backend: prepared.Backend, Message: fmt.Sprintf("exit_code=%d", exitCode)})
 	return model.Result{ExitCode: exitCode, Backend: prepared.Backend}, nil
+}
+
+// selectRequestBackend is shared by preview and execution. It rejects a scoped
+// filesystem policy before an allowlist proxy or backend preparation can run.
+func (m *Manager) selectRequestBackend(ctx context.Context, req model.Request) (backend.Backend, model.CapabilityReport, error) {
+	selected, report, err := backend.Select(ctx, m.opts.BackendPreference, m.opts.Enforcement)
+	if err != nil {
+		return nil, report, err
+	}
+	if req.Policy.RequiresExactFilePermissions() && !report.ExactFilePermissions {
+		return selected, report, fmt.Errorf("backend %q does not support exact file permissions", selected.Name())
+	}
+	return selected, report, nil
+}
+
+func (m *Manager) failedPlan(req model.Request, selected backend.Backend, report model.CapabilityReport) model.Plan {
+	backendName := report.Backend
+	platform := report.Platform
+	if selected != nil {
+		backendName = selected.Name()
+		platform = selected.Platform()
+	}
+	return model.Plan{
+		Backend:           backendName,
+		Platform:          platform,
+		Cwd:               req.Cwd,
+		CapabilityReport:  report,
+		EffectivePolicy:   summarizePolicy(req.Policy),
+		Enforcement:       m.opts.Enforcement,
+		BackendPreference: m.opts.BackendPreference,
+	}
 }
 
 func (m *Manager) Close() error {

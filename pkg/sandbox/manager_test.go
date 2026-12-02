@@ -66,22 +66,26 @@ func TestNoopManagerPrepare(t *testing.T) {
 	}
 }
 
-func TestNoopManagerRejectsExactFilePermissions(t *testing.T) {
+func TestNoopManagerRejectsExactFilePermissionsBeforeAllowlistSetup(t *testing.T) {
 	manager, err := NewManager(Options{BackendPreference: BackendNoop, Enforcement: EnforcementBestEffort})
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := manager.Prepare(context.Background(), Request{
+	request := Request{
 		Command: []string{"echo", "hi"},
 		Policy: Policy{Filesystem: FilesystemPolicy{
 			ReadMasks: []FileMask{{Root: "/synthetic", AllowFiles: []string{"/synthetic/allowed"}}},
-		}},
-	})
+		}, Network: NetworkPolicy{Mode: NetworkAllowlist}},
+	}
+	plan, err := manager.Prepare(context.Background(), request)
 	if err == nil || !strings.Contains(err.Error(), "does not support exact file permissions") {
 		t.Fatalf("Prepare() error = %v", err)
 	}
 	if plan == nil || plan.CapabilityReport.ExactFilePermissions {
 		t.Fatalf("unexpected plan capability report: %+v", plan)
+	}
+	if _, err := manager.Run(context.Background(), request); err == nil || !strings.Contains(err.Error(), "does not support exact file permissions") {
+		t.Fatalf("Run() error = %v", err)
 	}
 }
 
