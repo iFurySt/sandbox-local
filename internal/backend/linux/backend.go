@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 
 	"github.com/iFurySt/sandbox-local/internal/fsx"
 	"github.com/iFurySt/sandbox-local/internal/helper"
@@ -111,16 +113,29 @@ func buildArgs(policy model.Policy, cwd string, command []string, managedProxyPo
 		}
 		args = append(args, "--ro-bind", path, path)
 	}
+	// Install parent masks before children so a later mount cannot hide a child mount point.
+	slices.Sort(readDeny)
+	var readOnlyMasks []string
 	for _, path := range readDeny {
 		if info, err := os.Stat(path); err == nil {
 			if info.IsDir() {
 				args = append(args, "--tmpfs", path)
+				for _, denied := range writeDeny {
+					if rel, err := filepath.Rel(denied, path); err == nil && filepath.IsLocal(rel) {
+						readOnlyMasks = append(readOnlyMasks, path)
+						break
+					}
+				}
 			} else {
 				args = append(args, "--bind", "/dev/null", path)
 			}
 		} else {
 			warnings = append(warnings, fmt.Sprintf("read deny path %q does not exist and was not masked", path))
 		}
+	}
+	// A tmpfs hides the underlying read-only mount. Seal it after nested masks are in place.
+	for _, path := range readOnlyMasks {
+		args = append(args, "--remount-ro", path)
 	}
 	if policy.Network.Mode == model.NetworkAllowlist {
 		if managedProxyPort <= 0 || managedProxySocket == "" {

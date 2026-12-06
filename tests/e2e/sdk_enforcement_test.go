@@ -17,6 +17,53 @@ import (
 	"github.com/iFurySt/sandbox-local/pkg/sandbox"
 )
 
+func TestLinuxMaskedDirectoryWriteDeny(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires the Linux bubblewrap backend")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	workdir := prepareWorkspace(t)
+	manager := newReadyManager(t, ctx, buildHelper(t, workdir))
+	policy := basePolicy(workdir)
+	private := filepath.Join(workdir, "private")
+	policy.Filesystem.WriteDeny = []string{private}
+	for _, dir := range []string{"private/sub", "private", "private-copy"} {
+		path := filepath.Join(workdir, dir)
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		policy.Filesystem.ReadDeny = append(policy.Filesystem.ReadDeny, path)
+	}
+
+	for _, tc := range []struct {
+		dir      string
+		writable bool
+	}{{"private", false}, {"private/sub", false}, {"private-copy", true}} {
+		t.Run(tc.dir, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			target := filepath.Join(tc.dir, "new.txt")
+			result, err := manager.Run(ctx, sandbox.Request{
+				Command: []string{"/bin/sh", "-c", `export LC_ALL=C; echo started; echo test > "$1"`, "sh", target},
+				Cwd:     workdir, Policy: policy,
+				Stdio: sandbox.Stdio{Stdout: &stdout, Stderr: &stderr},
+			})
+			if err != nil {
+				t.Fatalf("run write to %s: %v", target, err)
+			}
+			if stdout.String() != "started\n" || (result.ExitCode == 0) != tc.writable {
+				t.Fatalf("write to %s: exit=%d stdout=%q stderr=%q", target, result.ExitCode, stdout.String(), stderr.String())
+			}
+			if !tc.writable && !strings.Contains(stderr.String(), "Read-only file system") {
+				t.Fatalf("expected read-only filesystem error, got %q", stderr.String())
+			}
+			if _, err := os.Stat(filepath.Join(workdir, target)); !os.IsNotExist(err) {
+				t.Fatalf("masked write affected host path %s: %v", target, err)
+			}
+		})
+	}
+}
+
 func TestSDKUpperAppFilesystemIsolation(t *testing.T) {
 	for _, action := range []sandbox.SeatbeltDefaultAction{sandbox.SeatbeltDefaultDeny, sandbox.SeatbeltDefaultAllow} {
 		t.Run(string(action), func(t *testing.T) { testSDKUpperAppFilesystemIsolation(t, action) })
