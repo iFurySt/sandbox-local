@@ -3,10 +3,14 @@ package windows
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/iFurySt/sandbox-local/internal/model"
 	syswindows "golang.org/x/sys/windows"
 )
 
@@ -149,5 +153,182 @@ func TestInvocationCleanupWaitsForAppContainerACLWriter(t *testing.T) {
 	unlock = nil
 	if err := state.Cleanup(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInvocationFileACLTracksOriginal(t *testing.T) {
+	for _, action := range []string{"delete", "move", "replace", "recreate", "write", "cmd", "parent", "symlink"} {
+		t.Run(action, func(t *testing.T) {
+			root := t.TempDir()
+			file := filepath.Join(root, "target.txt")
+			write := func() {
+				t.Helper()
+				if err := os.WriteFile(file, []byte("data"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			acl := func(path string) string {
+				t.Helper()
+				sd, err := syswindows.GetNamedSecurityInfo(path, syswindows.SE_FILE_OBJECT, syswindows.DACL_SECURITY_INFORMATION)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return sd.String()
+			}
+			write()
+			var target, targetACL string
+			if action == "symlink" {
+				target = file
+				targetACL = acl(target)
+				file = filepath.Join(root, "link.txt")
+				if err := os.Symlink(target, file); err != nil {
+					if errors.Is(err, syswindows.ERROR_PRIVILEGE_NOT_HELD) {
+						t.Skip(err)
+					}
+					t.Fatal(err)
+				}
+			}
+			before := acl(file)
+			sid, err := syswindows.StringToSid("S-1-5-21-123-234-345-789")
+			if err != nil {
+				t.Fatal(err)
+			}
+			capability, err := newCapabilitySID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := &sandboxState{}
+			defer func() {
+				if state != nil {
+					if err := state.Cleanup(t.Context()); err != nil {
+						t.Error(err)
+					}
+				}
+			}()
+			if action == "symlink" {
+				// Simulate a link substituted after filesystemPlans resolved the path.
+				entries := aclEntries(aclPlan{mode: syswindows.GRANT_ACCESS, mask: syswindows.FILE_GENERIC_WRITE}, 0, sid, capability)
+				for i, principal := range []*syswindows.SID{sid, capability} {
+					if err := applyPathACL(file, entries[i], principal, state, map[string]struct{}{}, false); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else if _, err := applyFilesystemPolicy(model.FilesystemPolicy{WriteAllow: []string{file}}, t.TempDir(), sid, capability, state); err != nil {
+				t.Fatal(err)
+			}
+			if got := acl(file); !strings.Contains(got, sid.String()) || !strings.Contains(got, capability.String()) {
+				t.Fatalf("missing temporary grants: %s", got)
+			}
+			original := file
+			var replacement string
+			switch action {
+			case "delete", "recreate":
+				if err := os.Remove(file); err != nil {
+					t.Fatal(err)
+				}
+				original = ""
+			case "move", "replace":
+				original = filepath.Join(t.TempDir(), "moved.txt")
+				if err := os.Rename(file, original); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink":
+				if acl(target) != targetACL {
+					t.Error("link grant changed target permissions")
+				}
+			case "cmd":
+				cmd := exec.Command("cmd.exe", "/d", "/c", "del target.txt && echo replacement>target.txt")
+				cmd.Dir = root
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("%v: %s", err, out)
+				}
+				if data, err := os.ReadFile(file); err != nil || strings.TrimSpace(string(data)) != "replacement" {
+					t.Fatalf("replacement: %q %v", data, err)
+				}
+				original = ""
+				replacement = acl(file)
+			case "parent":
+				dst := filepath.Join(t.TempDir(), "renamed")
+				if err := os.Rename(root, dst); err != nil {
+					t.Fatal(err)
+				}
+				original = filepath.Join(dst, "target.txt")
+			case "write":
+				write()
+			}
+			if action == "replace" || action == "recreate" {
+				write()
+				replacement = acl(file)
+			}
+			err = state.Cleanup(t.Context())
+			state = nil
+			if err != nil {
+				t.Fatal(err)
+			}
+			if action == "write" && acl(file) != before {
+				t.Errorf("changed existing permissions: %s -> %s", before, acl(file))
+			}
+			if action == "delete" {
+				if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("deleted file stat: %v", err)
+				}
+			}
+			if original != "" {
+				if got := acl(original); strings.Contains(got, sid.String()) || strings.Contains(got, capability.String()) {
+					t.Errorf("temporary grants remain: %s", got)
+				}
+			}
+			if replacement != "" && acl(file) != replacement {
+				t.Errorf("replacement ACL changed: %s -> %s", replacement, acl(file))
+			}
+		})
+	}
+}
+
+func TestInvocationFileACLRetry(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "retry.txt")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	sid, err := newCapabilitySID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := &sandboxState{}
+	entry := aclEntries(aclPlan{mode: syswindows.DENY_ACCESS, mask: syswindows.FILE_WRITE_DATA}, 0, sid, nil)
+	if err := applyPathACL(file, entry[0], sid, state, map[string]struct{}{}, false); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := state.acls[0]
+	sd, err := syswindows.GetNamedSecurityInfo(file, syswindows.SE_FILE_OBJECT, syswindows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an external DACL change that prevents incremental cleanup.
+	if err := setPathDACL(file, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Cleanup(t.Context()); err == nil || len(state.acls) != 1 {
+		t.Fatalf("lost failed cleanup: %v", err)
+	}
+	if err := setPathDACL(file, dacl, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Cleanup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.acls) != 0 || (snapshot.volume != nil && snapshot.volume.Fd() != ^uintptr(0)) {
+		t.Fatal("retry did not release the snapshot")
+	}
+	after, err := syswindows.GetNamedSecurityInfo(file, syswindows.SE_FILE_OBJECT, syswindows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(after.String(), sid.String()) {
+		t.Fatal("deny ACE remains after retry")
 	}
 }
