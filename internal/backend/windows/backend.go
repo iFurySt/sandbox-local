@@ -244,6 +244,14 @@ type sandboxState struct {
 	aclUnlock          func() error
 }
 
+type aclTarget uint8
+
+const (
+	aclDirectory aclTarget = iota
+	aclFile
+	aclAncestor
+)
+
 type aclSnapshot struct {
 	volume    *os.File
 	fileID    uint64
@@ -418,7 +426,7 @@ func applyFilesystemPolicy(policy model.FilesystemPolicy, cwd string, sid, write
 			Trustee: syswindows.TRUSTEE{TrusteeForm: syswindows.TRUSTEE_IS_SID,
 				TrusteeType: syswindows.TRUSTEE_IS_USER, TrusteeValue: syswindows.TrusteeValueFromSID(sid)},
 		}
-		if err := applyPathACL(path, entry, sid, state, snapshots, true); err != nil {
+		if err := applyPathACL(path, entry, sid, state, snapshots, aclAncestor); err != nil {
 			// System-owned ancestors can already expose metadata to the runner.
 			// Do not take ownership or change their inherited permissions.
 			if errors.Is(err, syswindows.ERROR_ACCESS_DENIED) {
@@ -437,17 +445,21 @@ func applyFilesystemPolicy(policy model.FilesystemPolicy, cwd string, sid, write
 			warnings = append(warnings, fmt.Sprintf("%s path %q does not exist and was not applied", plan.label, plan.path))
 			continue
 		}
+		target := aclFile
 		inheritance := uint32(0)
-		if info.IsDir() && plan.inherit {
-			inheritance = syswindows.OBJECT_INHERIT_ACE | syswindows.CONTAINER_INHERIT_ACE
+		if info.IsDir() {
+			target = aclDirectory
+			if plan.inherit {
+				inheritance = syswindows.OBJECT_INHERIT_ACE | syswindows.CONTAINER_INHERIT_ACE
+			}
 		}
 		entries := aclEntries(plan, inheritance, sid, writeCapabilitySID)
-		if err := applyPathACL(plan.path, entries[0], sid, state, snapshots, false); err != nil {
+		if err := applyPathACL(plan.path, entries[0], sid, state, snapshots, target); err != nil {
 			return nil, fmt.Errorf("apply %s ACL to %q: %w", plan.label, plan.path, err)
 		}
 		if len(entries) == 2 {
 			entry := entries[1]
-			if err := applyPathACL(plan.path, entry, writeCapabilitySID, state, snapshots, false); err != nil {
+			if err := applyPathACL(plan.path, entry, writeCapabilitySID, state, snapshots, target); err != nil {
 				return nil, fmt.Errorf("apply %s capability ACL to %q: %w", plan.label, plan.path, err)
 			}
 		}
@@ -559,7 +571,7 @@ func filesystemPlans(policy model.FilesystemPolicy, cwd string) ([]aclPlan, []st
 
 // A file handle held across execution prevents cmd.exe from recreating a
 // deleted file and can block renaming its parent. Keep only the volume open.
-func (s *aclSnapshot) bindNTFS(filesOnly bool) error {
+func (s *aclSnapshot) bindNTFS() error {
 	name, err := syswindows.UTF16PtrFromString(s.path)
 	if err != nil {
 		return err
@@ -572,15 +584,6 @@ func (s *aclSnapshot) bindNTFS(filesOnly bool) error {
 		return err
 	}
 	defer syswindows.CloseHandle(h)
-	var info syswindows.ByHandleFileInformation
-	if err := syswindows.GetFileInformationByHandle(h, &info); err != nil {
-		return err
-	}
-	// Explicit directory grants keep path-based rollback, including null
-	// DACLs. A non-inheriting ACE alone does not identify a file.
-	if filesOnly && info.FileAttributes&syswindows.FILE_ATTRIBUTE_DIRECTORY != 0 {
-		return nil
-	}
 	var fs [32]uint16
 	if err := syswindows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, nil, &fs[0], uint32(len(fs))); err != nil {
 		return err
@@ -605,6 +608,10 @@ func (s *aclSnapshot) bindNTFS(filesOnly bool) error {
 	root, _, ok := strings.Cut(syswindows.UTF16ToString(buf[:n]), `}\`)
 	if !ok || !strings.HasPrefix(root, `\\?\Volume{`) {
 		return nil
+	}
+	var info syswindows.ByHandleFileInformation
+	if err := syswindows.GetFileInformationByHandle(h, &info); err != nil {
+		return err
 	}
 	rootName, err := syswindows.UTF16PtrFromString(root + `}\`)
 	if err != nil {
@@ -639,12 +646,13 @@ func (s aclSnapshot) openFile() (syswindows.Handle, error) {
 	return h, err
 }
 
-func applyPathACL(path string, entry syswindows.EXPLICIT_ACCESS, sid *syswindows.SID, state *sandboxState, snapshots map[string]struct{}, localOnly bool) error {
-	snapshot := aclSnapshot{path: path, sid: sid, localOnly: localOnly}
+func applyPathACL(path string, entry syswindows.EXPLICIT_ACCESS, sid *syswindows.SID, state *sandboxState, snapshots map[string]struct{}, target aclTarget) error {
+	snapshot := aclSnapshot{path: path, sid: sid, localOnly: target == aclAncestor}
 	var h syswindows.Handle
-	// Inheritable grants on directory trees keep their existing path semantics.
-	if localOnly || entry.Inheritance == 0 {
-		if err := snapshot.bindNTFS(!localOnly); err != nil {
+	// After the first grant replaces a null DACL, reopening the directory
+	// for file identity can fail even when the owner can still edit its ACL.
+	if target != aclDirectory {
+		if err := snapshot.bindNTFS(); err != nil {
 			return err
 		}
 		if snapshot.volume != nil {
@@ -726,7 +734,7 @@ func restoreACL(snapshot aclSnapshot) error {
 		// before treating this ambiguous status as a completed deletion.
 		if err == syswindows.STATUS_INVALID_PARAMETER || err == syswindows.STATUS_OBJECT_NAME_NOT_FOUND || err == syswindows.STATUS_NO_SUCH_FILE {
 			current := aclSnapshot{path: snapshot.path}
-			if probeErr := current.bindNTFS(false); probeErr != nil {
+			if probeErr := current.bindNTFS(); probeErr != nil {
 				if errors.Is(probeErr, os.ErrNotExist) {
 					return nil
 				}

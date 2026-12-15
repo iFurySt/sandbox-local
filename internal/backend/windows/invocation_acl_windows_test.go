@@ -53,7 +53,7 @@ func TestInvocationACLCleanupPreservesOtherInvocation(t *testing.T) {
 				}
 				entry := syswindows.EXPLICIT_ACCESS{AccessPermissions: syswindows.FILE_WRITE_DATA, AccessMode: mode,
 					Trustee: syswindows.TRUSTEE{TrusteeForm: syswindows.TRUSTEE_IS_SID, TrusteeValue: syswindows.TrusteeValueFromSID(sid)}}
-				if err := applyPathACL(root, entry, sid, states[i], map[string]struct{}{}, false); err != nil {
+				if err := applyPathACL(root, entry, sid, states[i], map[string]struct{}{}, aclDirectory); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -91,7 +91,7 @@ func TestInvocationNullDACLRestoresAfterMultipleEntries(t *testing.T) {
 		}
 		entry := syswindows.EXPLICIT_ACCESS{AccessPermissions: syswindows.FILE_WRITE_DATA, AccessMode: syswindows.GRANT_ACCESS,
 			Trustee: syswindows.TRUSTEE{TrusteeForm: syswindows.TRUSTEE_IS_SID, TrusteeValue: syswindows.TrusteeValueFromSID(sid)}}
-		if err := applyPathACL(root, entry, sid, state, snapshots, false); err != nil {
+		if err := applyPathACL(root, entry, sid, state, snapshots, aclDirectory); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -121,7 +121,7 @@ func TestInvocationCleanupWaitsForAppContainerACLWriter(t *testing.T) {
 	state := &sandboxState{}
 	entry := syswindows.EXPLICIT_ACCESS{AccessPermissions: syswindows.FILE_WRITE_DATA, AccessMode: syswindows.GRANT_ACCESS,
 		Trustee: syswindows.TRUSTEE{TrusteeForm: syswindows.TRUSTEE_IS_SID, TrusteeValue: syswindows.TrusteeValueFromSID(sid)}}
-	if err := applyPathACL(root, entry, sid, state, map[string]struct{}{}, false); err != nil {
+	if err := applyPathACL(root, entry, sid, state, map[string]struct{}{}, aclDirectory); err != nil {
 		t.Fatal(err)
 	}
 	unlock, err := lockAppContainerACL(t.Context())
@@ -209,7 +209,7 @@ func TestInvocationFileACLTracksOriginal(t *testing.T) {
 				// Simulate a link substituted after filesystemPlans resolved the path.
 				entries := aclEntries(aclPlan{mode: syswindows.GRANT_ACCESS, mask: syswindows.FILE_GENERIC_WRITE}, 0, sid, capability)
 				for i, principal := range []*syswindows.SID{sid, capability} {
-					if err := applyPathACL(file, entries[i], principal, state, map[string]struct{}{}, false); err != nil {
+					if err := applyPathACL(file, entries[i], principal, state, map[string]struct{}{}, aclFile); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -296,7 +296,7 @@ func TestInvocationFileACLRetry(t *testing.T) {
 	}
 	state := &sandboxState{}
 	entry := aclEntries(aclPlan{mode: syswindows.DENY_ACCESS, mask: syswindows.FILE_WRITE_DATA}, 0, sid, nil)
-	if err := applyPathACL(file, entry[0], sid, state, map[string]struct{}{}, false); err != nil {
+	if err := applyPathACL(file, entry[0], sid, state, map[string]struct{}{}, aclFile); err != nil {
 		t.Fatal(err)
 	}
 	snapshot := state.acls[0]
