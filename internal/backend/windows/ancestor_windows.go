@@ -61,8 +61,14 @@ func setPathDACL(path string, acl *syswindows.ACL, localOnly bool) (resultErr er
 	return setLocalDACL(handle, acl)
 }
 
+// SE_FILE_OBJECT reconstructs inheritance from the path. Handles opened by
+// file ID have no parent path, so read the stored DACL and control bits directly.
+func localSecurityInfo(handle syswindows.Handle) (*syswindows.SECURITY_DESCRIPTOR, error) {
+	return syswindows.GetSecurityInfo(handle, syswindows.SE_KERNEL_OBJECT, syswindows.DACL_SECURITY_INFORMATION)
+}
+
 func setLocalDACL(handle syswindows.Handle, acl *syswindows.ACL) error {
-	sd, err := syswindows.GetSecurityInfo(handle, syswindows.SE_FILE_OBJECT, syswindows.DACL_SECURITY_INFORMATION)
+	sd, err := localSecurityInfo(handle)
 	if err != nil {
 		return err
 	}

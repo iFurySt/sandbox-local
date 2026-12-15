@@ -559,7 +559,7 @@ func filesystemPlans(policy model.FilesystemPolicy, cwd string) ([]aclPlan, []st
 
 // A file handle held across execution prevents cmd.exe from recreating a
 // deleted file and can block renaming its parent. Keep only the volume open.
-func (s *aclSnapshot) bindNTFS() error {
+func (s *aclSnapshot) bindNTFS(filesOnly bool) error {
 	name, err := syswindows.UTF16PtrFromString(s.path)
 	if err != nil {
 		return err
@@ -572,6 +572,15 @@ func (s *aclSnapshot) bindNTFS() error {
 		return err
 	}
 	defer syswindows.CloseHandle(h)
+	var info syswindows.ByHandleFileInformation
+	if err := syswindows.GetFileInformationByHandle(h, &info); err != nil {
+		return err
+	}
+	// Explicit directory grants keep path-based rollback, including null
+	// DACLs. A non-inheriting ACE alone does not identify a file.
+	if filesOnly && info.FileAttributes&syswindows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		return nil
+	}
 	var fs [32]uint16
 	if err := syswindows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, nil, &fs[0], uint32(len(fs))); err != nil {
 		return err
@@ -596,10 +605,6 @@ func (s *aclSnapshot) bindNTFS() error {
 	root, _, ok := strings.Cut(syswindows.UTF16ToString(buf[:n]), `}\`)
 	if !ok || !strings.HasPrefix(root, `\\?\Volume{`) {
 		return nil
-	}
-	var info syswindows.ByHandleFileInformation
-	if err := syswindows.GetFileInformationByHandle(h, &info); err != nil {
-		return err
 	}
 	rootName, err := syswindows.UTF16PtrFromString(root + `}\`)
 	if err != nil {
@@ -639,7 +644,7 @@ func applyPathACL(path string, entry syswindows.EXPLICIT_ACCESS, sid *syswindows
 	var h syswindows.Handle
 	// Inheritable grants on directory trees keep their existing path semantics.
 	if localOnly || entry.Inheritance == 0 {
-		if err := snapshot.bindNTFS(); err != nil {
+		if err := snapshot.bindNTFS(!localOnly); err != nil {
 			return err
 		}
 		if snapshot.volume != nil {
@@ -661,7 +666,7 @@ func applyPathACL(path string, entry syswindows.EXPLICIT_ACCESS, sid *syswindows
 
 func (s aclSnapshot) securityInfo(h syswindows.Handle) (*syswindows.SECURITY_DESCRIPTOR, error) {
 	if h != 0 {
-		return syswindows.GetSecurityInfo(h, syswindows.SE_FILE_OBJECT, syswindows.DACL_SECURITY_INFORMATION)
+		return localSecurityInfo(h)
 	}
 	return syswindows.GetNamedSecurityInfo(s.path, syswindows.SE_FILE_OBJECT, syswindows.DACL_SECURITY_INFORMATION)
 }
@@ -721,7 +726,7 @@ func restoreACL(snapshot aclSnapshot) error {
 		// before treating this ambiguous status as a completed deletion.
 		if err == syswindows.STATUS_INVALID_PARAMETER || err == syswindows.STATUS_OBJECT_NAME_NOT_FOUND || err == syswindows.STATUS_NO_SUCH_FILE {
 			current := aclSnapshot{path: snapshot.path}
-			if probeErr := current.bindNTFS(); probeErr != nil {
+			if probeErr := current.bindNTFS(false); probeErr != nil {
 				if errors.Is(probeErr, os.ErrNotExist) {
 					return nil
 				}
