@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/iFurySt/sandbox-local/internal/fsx"
 	"github.com/iFurySt/sandbox-local/internal/helper"
@@ -244,6 +245,8 @@ type sandboxState struct {
 }
 
 type aclSnapshot struct {
+	volume    *os.File
+	fileID    uint64
 	path      string
 	sddl      string // Only populated when the original DACL was null.
 	sid       *syswindows.SID
@@ -356,9 +359,19 @@ func (s *sandboxState) Cleanup(ctx context.Context) error {
 			s.aclUnlock = unlock
 		}
 		if s.lock != nil && s.aclUnlock != nil {
+			// Keep failed snapshots for a retry, never reuse a closed handle.
+			pending := len(s.acls)
 			for i := len(s.acls) - 1; i >= 0; i-- {
-				errs = append(errs, restoreACL(s.acls[i]))
+				snapshot := s.acls[i]
+				if err := restoreACL(snapshot); err != nil {
+					errs = append(errs, err)
+					pending--
+					s.acls[pending] = snapshot
+				} else if snapshot.volume != nil {
+					errs = append(errs, snapshot.volume.Close())
+				}
 			}
+			s.acls = s.acls[pending:]
 		}
 	}
 	if s.aclUnlock != nil {
@@ -428,13 +441,19 @@ func applyFilesystemPolicy(policy model.FilesystemPolicy, cwd string, sid, write
 		if info.IsDir() && plan.inherit {
 			inheritance = syswindows.OBJECT_INHERIT_ACE | syswindows.CONTAINER_INHERIT_ACE
 		}
+		apply := func(entry syswindows.EXPLICIT_ACCESS, principal *syswindows.SID) error {
+			if info.IsDir() {
+				return applyPathACL(plan.path, entry, principal, state, snapshots, false)
+			}
+			file := aclSnapshot{path: plan.path, sid: principal}
+			return file.applyByID(entry, state, snapshots)
+		}
 		entries := aclEntries(plan, inheritance, sid, writeCapabilitySID)
-		if err := applyPathACL(plan.path, entries[0], sid, state, snapshots, false); err != nil {
+		if err := apply(entries[0], sid); err != nil {
 			return nil, fmt.Errorf("apply %s ACL to %q: %w", plan.label, plan.path, err)
 		}
 		if len(entries) == 2 {
-			entry := entries[1]
-			if err := applyPathACL(plan.path, entry, writeCapabilitySID, state, snapshots, false); err != nil {
+			if err := apply(entries[1], writeCapabilitySID); err != nil {
 				return nil, fmt.Errorf("apply %s capability ACL to %q: %w", plan.label, plan.path, err)
 			}
 		}
@@ -544,8 +563,131 @@ func filesystemPlans(policy model.FilesystemPolicy, cwd string) ([]aclPlan, []st
 	return plans, nil, nil
 }
 
+// A file handle held across execution prevents cmd.exe from recreating a
+// deleted file and can block renaming its parent. Keep only the volume open.
+func (s *aclSnapshot) bindNTFS() error {
+	name, err := syswindows.UTF16PtrFromString(s.path)
+	if err != nil {
+		return err
+	}
+	// Match GetNamedSecurityInfo: grant the link itself, never its target.
+	h, err := syswindows.CreateFile(name, 0,
+		syswindows.FILE_SHARE_READ|syswindows.FILE_SHARE_WRITE|syswindows.FILE_SHARE_DELETE,
+		nil, syswindows.OPEN_EXISTING, syswindows.FILE_FLAG_BACKUP_SEMANTICS|syswindows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return err
+	}
+	defer syswindows.CloseHandle(h)
+	var fs [32]uint16
+	if err := syswindows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, nil, &fs[0], uint32(len(fs))); err != nil {
+		return err
+	}
+	if syswindows.UTF16ToString(fs[:]) != "NTFS" {
+		return nil
+	}
+	// GUID paths bind to the actual volume, including mounted folders.
+	buf := make([]uint16, 32768)
+	const volumeNameGUID = 1
+	n, err := syswindows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), volumeNameGUID)
+	if errors.Is(err, syswindows.ERROR_PATH_NOT_FOUND) || errors.Is(err, syswindows.ERROR_NOT_SUPPORTED) {
+		// Network shares have no local volume GUID.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if n >= uint32(len(buf)) {
+		return syswindows.ERROR_INSUFFICIENT_BUFFER
+	}
+	root, _, ok := strings.Cut(syswindows.UTF16ToString(buf[:n]), `}\`)
+	if !ok || !strings.HasPrefix(root, `\\?\Volume{`) {
+		return nil
+	}
+	var info syswindows.ByHandleFileInformation
+	if err := syswindows.GetFileInformationByHandle(h, &info); err != nil {
+		return err
+	}
+	rootName, err := syswindows.UTF16PtrFromString(root + `}\`)
+	if err != nil {
+		return err
+	}
+	volume, err := syswindows.CreateFile(rootName, 0,
+		syswindows.FILE_SHARE_READ|syswindows.FILE_SHARE_WRITE|syswindows.FILE_SHARE_DELETE,
+		nil, syswindows.OPEN_EXISTING, syswindows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return err
+	}
+	s.volume = os.NewFile(uintptr(volume), root+`}\`)
+	s.fileID = uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow)
+	return nil
+}
+
+func (s aclSnapshot) openFile() (syswindows.Handle, error) {
+	defer runtime.KeepAlive(s.volume)
+	// FILE_OPEN_BY_FILE_ID takes an 8-byte binary NTFS reference as the name.
+	name := syswindows.NTUnicodeString{Length: 8, MaximumLength: 8, Buffer: (*uint16)(unsafe.Pointer(&s.fileID))}
+	attrs := syswindows.OBJECT_ATTRIBUTES{RootDirectory: syswindows.Handle(s.volume.Fd()), ObjectName: &name}
+	attrs.Length = uint32(unsafe.Sizeof(attrs))
+	var h syswindows.Handle
+	var status syswindows.IO_STATUS_BLOCK
+	err := syswindows.NtCreateFile(&h, syswindows.READ_CONTROL|syswindows.WRITE_DAC, &attrs, &status, nil, 0,
+		syswindows.FILE_SHARE_READ|syswindows.FILE_SHARE_WRITE|syswindows.FILE_SHARE_DELETE, syswindows.FILE_OPEN,
+		syswindows.FILE_OPEN_BY_FILE_ID|syswindows.FILE_OPEN_REPARSE_POINT, 0, 0)
+	// Preserve the existing Win32 access-denied handling for system ancestors.
+	if err == syswindows.STATUS_ACCESS_DENIED {
+		return 0, syswindows.ERROR_ACCESS_DENIED
+	}
+	return h, err
+}
+
 func applyPathACL(path string, entry syswindows.EXPLICIT_ACCESS, sid *syswindows.SID, state *sandboxState, snapshots map[string]struct{}, localOnly bool) error {
-	sd, err := syswindows.GetNamedSecurityInfo(path, syswindows.SE_FILE_OBJECT, syswindows.DACL_SECURITY_INFORMATION)
+	snapshot := aclSnapshot{path: path, sid: sid, localOnly: localOnly}
+	if localOnly {
+		return snapshot.applyByID(entry, state, snapshots)
+	}
+	// Directory grants can replace a null DACL and prevent a second identity lookup.
+	return snapshot.apply(entry, state, snapshots, 0)
+}
+
+func (snapshot aclSnapshot) applyByID(entry syswindows.EXPLICIT_ACCESS, state *sandboxState, snapshots map[string]struct{}) error {
+	if err := snapshot.bindNTFS(); err != nil {
+		return err
+	}
+	if snapshot.volume == nil {
+		return snapshot.apply(entry, state, snapshots, 0)
+	}
+	h, err := snapshot.openFile()
+	if err != nil {
+		return errors.Join(err, snapshot.volume.Close())
+	}
+	defer syswindows.CloseHandle(h)
+	before := len(state.acls)
+	err = snapshot.apply(entry, state, snapshots, h)
+	if len(state.acls) == before {
+		return errors.Join(err, snapshot.volume.Close())
+	}
+	return err
+}
+
+func (s aclSnapshot) securityInfo(h syswindows.Handle) (*syswindows.SECURITY_DESCRIPTOR, error) {
+	if h != 0 {
+		// A handle opened by ID lacks the parent path used to reconstruct inheritance.
+		return syswindows.GetSecurityInfo(h, syswindows.SE_KERNEL_OBJECT, syswindows.DACL_SECURITY_INFORMATION)
+	}
+	return syswindows.GetNamedSecurityInfo(s.path, syswindows.SE_FILE_OBJECT, syswindows.DACL_SECURITY_INFORMATION)
+}
+
+func (s aclSnapshot) setDACL(h syswindows.Handle, acl *syswindows.ACL) error {
+	if h != 0 {
+		// SetSecurityInfo can recompute inheritance from the volume root
+		// when the handle was opened by ID, changing unrelated ACEs.
+		return setLocalDACL(h, acl, syswindows.SE_KERNEL_OBJECT)
+	}
+	return setPathDACL(s.path, acl, s.localOnly)
+}
+
+func (s aclSnapshot) apply(entry syswindows.EXPLICIT_ACCESS, state *sandboxState, snapshots map[string]struct{}, h syswindows.Handle) error {
+	sd, err := s.securityInfo(h)
 	if err != nil {
 		return err
 	}
@@ -555,35 +697,61 @@ func applyPathACL(path string, entry syswindows.EXPLICIT_ACCESS, sid *syswindows
 	}
 	// A null DACL already permits metadata access. Replacing it with a
 	// narrow grant would unexpectedly remove other users' existing access.
-	if localOnly && dacl == nil {
+	if s.localOnly && dacl == nil {
 		return nil
 	}
 	newACL, err := syswindows.ACLFromEntries([]syswindows.EXPLICIT_ACCESS{entry}, dacl)
 	if err != nil {
 		return err
 	}
-	if err := setPathDACL(path, newACL, localOnly); err != nil {
+	if err := s.setDACL(h, newACL); err != nil {
 		return err
 	}
-	key := strings.ToLower(path)
+	key := strings.ToLower(s.path)
 	if _, ok := snapshots[key]; ok {
 		return nil
 	}
 	if dacl == nil {
-		// A null DACL has no ACEs to restore incrementally. Retain the
-		// legacy execution lock whenever a policy replaces one.
-		state.acls = append(state.acls, aclSnapshot{path: path, sddl: sd.String(), localOnly: localOnly})
 		snapshots[key] = struct{}{}
+		// A null DACL requires exclusive, full rollback.
+		s.sddl = sd.String()
+		s.sid = nil
 		state.keepLock = true
-	} else {
-		state.acls = append(state.acls, aclSnapshot{path: path, sid: sid, localOnly: localOnly})
 	}
+	state.acls = append(state.acls, s)
 	return nil
 }
 
 func restoreACL(snapshot aclSnapshot) error {
+	var h syswindows.Handle
+	if snapshot.volume != nil {
+		var err error
+		h, err = snapshot.openFile()
+		// NTFS also reports INVALID_PARAMETER for a deleted file reference.
+		// The same ID was opened at setup. Verify the name is gone or reused
+		// before treating this ambiguous status as a completed deletion.
+		if err == syswindows.STATUS_INVALID_PARAMETER || err == syswindows.STATUS_OBJECT_NAME_NOT_FOUND || err == syswindows.STATUS_NO_SUCH_FILE {
+			current := aclSnapshot{path: snapshot.path}
+			if probeErr := current.bindNTFS(); probeErr != nil {
+				if errors.Is(probeErr, os.ErrNotExist) {
+					return nil
+				}
+				return errors.Join(err, probeErr)
+			}
+			if current.volume != nil {
+				defer current.volume.Close()
+				if current.fileID != snapshot.fileID || current.volume.Name() != snapshot.volume.Name() {
+					return nil
+				}
+			}
+		}
+		if err != nil {
+			return err
+		}
+		defer syswindows.CloseHandle(h)
+	}
 	if snapshot.sid != nil {
-		sd, err := syswindows.GetNamedSecurityInfo(snapshot.path, syswindows.SE_FILE_OBJECT, syswindows.DACL_SECURITY_INFORMATION)
+		sd, err := snapshot.securityInfo(h)
 		if err != nil {
 			return err
 		}
@@ -595,7 +763,7 @@ func restoreACL(snapshot aclSnapshot) error {
 		if err != nil {
 			return err
 		}
-		return setPathDACL(snapshot.path, updated, snapshot.localOnly)
+		return snapshot.setDACL(h, updated)
 	}
 	sd, err := syswindows.SecurityDescriptorFromString(snapshot.sddl)
 	if err != nil {
@@ -605,5 +773,5 @@ func restoreACL(snapshot aclSnapshot) error {
 	if err != nil && !errors.Is(err, syswindows.ERROR_OBJECT_NOT_FOUND) {
 		return err
 	}
-	return setPathDACL(snapshot.path, dacl, snapshot.localOnly)
+	return snapshot.setDACL(h, dacl)
 }

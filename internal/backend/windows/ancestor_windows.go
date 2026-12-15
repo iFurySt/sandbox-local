@@ -58,7 +58,11 @@ func setPathDACL(path string, acl *syswindows.ACL, localOnly bool) (resultErr er
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, syswindows.CloseHandle(handle)) }()
-	sd, err := syswindows.GetSecurityInfo(handle, syswindows.SE_FILE_OBJECT, syswindows.DACL_SECURITY_INFORMATION)
+	return setLocalDACL(handle, acl, syswindows.SE_FILE_OBJECT)
+}
+
+func setLocalDACL(handle syswindows.Handle, acl *syswindows.ACL, objectType syswindows.SE_OBJECT_TYPE) error {
+	sd, err := syswindows.GetSecurityInfo(handle, objectType, syswindows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return err
 	}
