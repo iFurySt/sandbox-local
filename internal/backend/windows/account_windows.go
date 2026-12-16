@@ -136,26 +136,6 @@ func lookupSID(username string) (*syswindows.SID, string, error) {
 	return sid, sid.String(), nil
 }
 
-func addOfflineFirewallRule(ctx context.Context, ruleName, sid string) error {
-	localUserSDDL := "D:(A;;CC;;;" + sid + ")"
-	script := fmt.Sprintf(
-		"New-NetFirewallRule -DisplayName '%s' -Direction Outbound -Action Block -LocalUser '%s' | Out-Null",
-		escapePowerShellSingleQuoted(ruleName), escapePowerShellSingleQuoted(localUserSDDL),
-	)
-	if out, err := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script).CombinedOutput(); err != nil {
-		return fmt.Errorf("create offline firewall rule: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
-}
-
-func removeFirewallRule(ctx context.Context, ruleName string) error {
-	script := fmt.Sprintf("Remove-NetFirewallRule -DisplayName '%s' -ErrorAction SilentlyContinue", escapePowerShellSingleQuoted(ruleName))
-	if out, err := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script).CombinedOutput(); err != nil {
-		return fmt.Errorf("remove offline firewall rule: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
-}
-
 func escapePowerShellSingleQuoted(value string) string {
 	return strings.ReplaceAll(value, "'", "''")
 }
