@@ -59,7 +59,7 @@ internal/engine          # 策略合并、后端选择、运行编排、cleanup
 - macOS：`Policy.Seatbelt.DefaultAction` 支持显式选择 `allow` 基线，省略或 `deny` 保持现有默认拒绝行为；两种基线均保留文件与网络规则。固定调用 `/usr/bin/sandbox-exec -p`，将完整动态生成的 Seatbelt profile 作为单个参数传递，不创建临时策略文件。策略仍受 macOS 进程参数大小上限约束；超出上限的任意大策略不受支持，启动会返回系统错误。
 - Linux：使用 bubblewrap / namespaces 表达 filesystem 与 network 隔离；`allowlist` 通过 sandbox 内 loopback bridge、host-managed proxy 和 seccomp exec wrapper 阻断直接 socket 绕过。
 - Windows 普通用户：自动选择 `windows-appcontainer`，每次调用创建并回收当前用户的 AppContainer profile。package SID 的局部 grant 与普通 restricting SID 的 deny 共同约束文件访问；跨进程文件锁串行化 ACL 更新，清理只移除当前身份的 ACE。helper 使用独立 desktop、管道 stdio 和 Job Object 启动进程树；offline 不授予网络 capability，open 保留 loopback 隔离，allowlist 显式拒绝。PowerShell 需要交互式用户会话。
-- Windows 提权进程：`sandbox-local setup windows` 保留既有预检入口。每次 `Run` 使用独立的临时本地账户、随机 capability SID、私有 window station 和 desktop。broker 不加载用户配置文件；真实命令使用 `WRITE_RESTRICTED` token，保留 capability、临时账户、logon SID 和 Everyone 作为 restricting SID，仍排除内置 Users 组。`offline` 和 `allowlist` 使用本次账户对应的出站防火墙规则，allowlist 流量仍走 host-managed HTTP/HTTPS proxy。
+- Windows 提权进程：`sandbox-local setup windows` 保留既有预检入口。每次 `Run` 使用独立的临时本地账户、随机 capability SID、私有 window station 和 desktop。broker 不加载用户配置文件；真实命令使用 `WRITE_RESTRICTED` token，保留 capability、临时账户、logon SID 和 Everyone 作为 restricting SID，仍排除内置 Users 组。`offline` 和 `allowlist` 使用本次账户对应的出站防火墙规则。创建和删除规则优先调用 Windows Firewall COM 接口，失败时回退到 PowerShell。两种方式都无法创建规则时终止执行。allowlist 流量仍走 host-managed HTTP/HTTPS proxy。
 
 任何平台无法强制执行的策略，都必须通过 capability report 或运行错误显式暴露，不能静默当作成功。
 

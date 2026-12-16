@@ -71,3 +71,16 @@ func TestInvocationCredentialCreatesLocalUser(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRemoveMissingFirewallRule(t *testing.T) {
+	if !syswindows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("requires an elevated token")
+	}
+	username, _, err := newInvocationLocalCredential()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := removeFirewallRule(t.Context(), "sandbox-local-"+username); err != nil {
+		t.Fatal(err)
+	}
+}
