@@ -251,6 +251,7 @@ type aclSnapshot struct {
 	sddl      string // Only populated when the original DACL was null.
 	sid       *syswindows.SID
 	localOnly bool
+	pairedSID *syswindows.SID
 }
 
 func setup(ctx context.Context, policy model.Policy, cwd string, managedProxyPort int) (_ *sandboxState, _ []string, resultErr error) {
@@ -428,7 +429,12 @@ func applyFilesystemPolicy(policy model.FilesystemPolicy, cwd string, sid, write
 			return nil, fmt.Errorf("allow ancestor metadata for %q: %w", path, err)
 		}
 	}
+	deny := runtimeWriteDeny(plans, policy.ReadOnlyRuntime)
+	var batched string
 	for _, plan := range plans {
+		if plan.path == batched {
+			continue
+		}
 		info, err := os.Stat(plan.path)
 		if err != nil {
 			if plan.required {
@@ -449,6 +455,16 @@ func applyFilesystemPolicy(policy model.FilesystemPolicy, cwd string, sid, write
 			return file.applyByID(entry, state, snapshots)
 		}
 		entries := aclEntries(plan, inheritance, sid, writeCapabilitySID)
+		if deny != nil && plan.path == deny.path && plan.mode == syswindows.GRANT_ACCESS && info.IsDir() {
+			// Apply the same ordered edits but propagate inheritance only once.
+			entries = append(entries, aclEntries(*deny, inheritance, sid, writeCapabilitySID)...)
+			snapshot := aclSnapshot{path: plan.path, sid: sid, pairedSID: writeCapabilitySID}
+			if err := snapshot.apply(entries[0], state, snapshots, 0, entries[1:]...); err != nil {
+				return nil, fmt.Errorf("apply runtime ACL to %q: %w", plan.path, err)
+			}
+			batched = plan.path
+			continue
+		}
 		if err := apply(entries[0], sid); err != nil {
 			return nil, fmt.Errorf("apply %s ACL to %q: %w", plan.label, plan.path, err)
 		}
@@ -459,6 +475,33 @@ func applyFilesystemPolicy(policy model.FilesystemPolicy, cwd string, sid, write
 		}
 	}
 	return warnings, nil
+}
+
+// Only batch an exact read grant + write denial. Never derive permissions from the hint.
+func runtimeWriteDeny(plans []aclPlan, root string) *aclPlan {
+	if root == "" {
+		return nil
+	}
+	var deny *aclPlan
+	read := false
+	for i := range plans {
+		p := &plans[i]
+		if p.path != root {
+			continue
+		}
+		switch p.label {
+		case "read grant":
+			read = true
+		case "write deny":
+			deny = p
+		default:
+			return nil
+		}
+	}
+	if !read {
+		return nil
+	}
+	return deny
 }
 
 func aclEntries(plan aclPlan, inheritance uint32, sid, writeCapabilitySID *syswindows.SID) []syswindows.EXPLICIT_ACCESS {
@@ -686,7 +729,7 @@ func (s aclSnapshot) setDACL(h syswindows.Handle, acl *syswindows.ACL) error {
 	return setPathDACL(s.path, acl, s.localOnly)
 }
 
-func (s aclSnapshot) apply(entry syswindows.EXPLICIT_ACCESS, state *sandboxState, snapshots map[string]struct{}, h syswindows.Handle) error {
+func (s aclSnapshot) apply(entry syswindows.EXPLICIT_ACCESS, state *sandboxState, snapshots map[string]struct{}, h syswindows.Handle, extra ...syswindows.EXPLICIT_ACCESS) error {
 	sd, err := s.securityInfo(h)
 	if err != nil {
 		return err
@@ -703,6 +746,12 @@ func (s aclSnapshot) apply(entry syswindows.EXPLICIT_ACCESS, state *sandboxState
 	newACL, err := syswindows.ACLFromEntries([]syswindows.EXPLICIT_ACCESS{entry}, dacl)
 	if err != nil {
 		return err
+	}
+	for _, next := range extra {
+		newACL, err = syswindows.ACLFromEntries([]syswindows.EXPLICIT_ACCESS{next}, newACL)
+		if err != nil {
+			return err
+		}
 	}
 	if err := s.setDACL(h, newACL); err != nil {
 		return err
@@ -759,7 +808,7 @@ func restoreACL(snapshot aclSnapshot) error {
 		if err != nil {
 			return err
 		}
-		updated, err := removeInvocationACE(dacl, snapshot.sid)
+		updated, err := removeInvocationACE(dacl, snapshot.sid, snapshot.pairedSID)
 		if err != nil {
 			return err
 		}

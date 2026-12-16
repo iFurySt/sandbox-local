@@ -312,12 +312,24 @@ func ownedTestExecutable(t *testing.T, workspace string) string {
 }
 
 func TestAppContainerOverlappingCleanupPreservesOtherInvocation(t *testing.T) {
+	testAppContainerOverlap(t, false)
+}
+
+func TestAppContainerReadOnlyRuntimeOverlap(t *testing.T) {
+	testAppContainerOverlap(t, true)
+}
+
+func testAppContainerOverlap(t *testing.T, runtime bool) {
+	t.Helper()
 	workspace := t.TempDir()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	request := model.Request{Command: []string{"cmd.exe", "/c", "echo ok"}, Cwd: workspace, HelperPath: exe, Env: map[string]string{"FAKE_CREDENTIAL": "synthetic-value"}, Policy: model.Policy{Filesystem: model.FilesystemPolicy{WriteAllow: []string{workspace}}}}
+	if runtime {
+		request.Policy.Filesystem = model.FilesystemPolicy{ReadOnlyRuntime: workspace, ReadAllow: []string{workspace}, WriteDeny: []string{workspace}}
+	}
 	first, cleanupFirst, err := prepareAppContainer(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)

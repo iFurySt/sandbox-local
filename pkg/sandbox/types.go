@@ -72,10 +72,12 @@ type Policy struct {
 }
 
 type FilesystemPolicy struct {
-	ReadDeny   []string
-	ReadAllow  []string
-	WriteAllow []string
-	WriteDeny  []string
+	// ReadOnlyRuntime hints at a Windows directory whose existing read grant and write denial can be applied together. It grants no access.
+	ReadOnlyRuntime string
+	ReadDeny        []string
+	ReadAllow       []string
+	WriteAllow      []string
+	WriteDeny       []string
 }
 
 type NetworkPolicy struct {

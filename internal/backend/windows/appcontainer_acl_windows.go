@@ -12,7 +12,7 @@ import (
 
 // SetEntriesInAcl(REVOKE_ACCESS) only removes allow ACEs. Cleanup must also
 // remove the ordinary deny SID, preserving opaque ACEs owned by other actors.
-func removeInvocationACE(old *syswindows.ACL, sid *syswindows.SID) (*syswindows.ACL, error) {
+func removeInvocationACE(old *syswindows.ACL, sid, paired *syswindows.SID) (*syswindows.ACL, error) {
 	if old == nil {
 		return nil, errors.New("AppContainer resource has no DACL")
 	}
@@ -38,7 +38,7 @@ func removeInvocationACE(old *syswindows.ACL, sid *syswindows.SID) (*syswindows.
 		}
 		if ace.Header.AceType == syswindows.ACCESS_ALLOWED_ACE_TYPE || ace.Header.AceType == syswindows.ACCESS_DENIED_ACE_TYPE {
 			entrySID := (*syswindows.SID)(unsafe.Pointer(&ace.SidStart))
-			if entrySID.Equals(sid) {
+			if entrySID.Equals(sid) || (paired != nil && entrySID.Equals(paired)) {
 				continue
 			}
 		}
