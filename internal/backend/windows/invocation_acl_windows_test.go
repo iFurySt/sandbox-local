@@ -332,3 +332,53 @@ func TestInvocationFileACLRetry(t *testing.T) {
 		t.Fatal("deny ACE remains after retry")
 	}
 }
+
+func TestReadOnlyRuntimeACL(t *testing.T) {
+	root := t.TempDir()
+	user, err := syswindows.StringToSid("S-1-5-21-123-234-345-456")
+	if err != nil {
+		t.Fatal(err)
+	}
+	capSID, err := syswindows.StringToSid("S-1-5-21-123-234-345-789")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func() string {
+		t.Helper()
+		sd, err := syswindows.GetNamedSecurityInfo(root, syswindows.SE_FILE_OBJECT, syswindows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sd.String()
+	}
+	var live, restored string
+	for _, tc := range []struct {
+		hint  string
+		count int
+	}{{"", 3}, {root, 1}, {root + "-other", 3}} {
+		state := &sandboxState{}
+		policy := model.FilesystemPolicy{ReadOnlyRuntime: tc.hint, ReadAllow: []string{root}, WriteDeny: []string{root}}
+		_, err := applyFilesystemPolicy(policy, root, user, capSID, state)
+		current := read()
+		count := 0
+		for _, a := range state.acls {
+			if a.path == root {
+				count++
+			}
+		}
+		if cleanupErr := state.Cleanup(t.Context()); cleanupErr != nil {
+			t.Fatal(cleanupErr)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count != tc.count {
+			t.Fatalf("hint %q: %d runtime snapshots, want %d", tc.hint, count, tc.count)
+		}
+		if tc.hint == "" {
+			live, restored = current, read()
+		} else if current != live || read() != restored {
+			t.Fatal("runtime ACL differs from unbatched policy")
+		}
+	}
+}

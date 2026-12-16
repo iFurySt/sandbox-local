@@ -312,12 +312,24 @@ func ownedTestExecutable(t *testing.T, workspace string) string {
 }
 
 func TestAppContainerOverlappingCleanupPreservesOtherInvocation(t *testing.T) {
+	testAppContainerOverlap(t, false)
+}
+
+func TestAppContainerReadOnlyRuntimeOverlap(t *testing.T) {
+	testAppContainerOverlap(t, true)
+}
+
+func testAppContainerOverlap(t *testing.T, runtime bool) {
+	t.Helper()
 	workspace := t.TempDir()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	request := model.Request{Command: []string{"cmd.exe", "/c", "echo ok"}, Cwd: workspace, HelperPath: exe, Env: map[string]string{"FAKE_CREDENTIAL": "synthetic-value"}, Policy: model.Policy{Filesystem: model.FilesystemPolicy{WriteAllow: []string{workspace}}}}
+	if runtime {
+		request.Policy.Filesystem = model.FilesystemPolicy{ReadOnlyRuntime: workspace, ReadAllow: []string{workspace}, WriteDeny: []string{workspace}}
+	}
 	first, cleanupFirst, err := prepareAppContainer(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
@@ -356,5 +368,48 @@ func TestAppContainerOverlappingCleanupPreservesOtherInvocation(t *testing.T) {
 	}
 	if strings.Contains(sd.String(), two.SID) || strings.Contains(sd.String(), two.DenySID) {
 		t.Fatalf("cleanup leaked invocation identities: %s", sd.String())
+	}
+}
+
+func TestAppContainerRuntimeACLEquivalence(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "child")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func(hint string) string {
+		t.Helper()
+		policy := model.FilesystemPolicy{ReadOnlyRuntime: hint, ReadAllow: []string{root}, WriteDeny: []string{root}}
+		cmd, cleanup, err := prepareAppContainer(t.Context(), model.Request{Command: []string{"cmd.exe"}, Cwd: root, HelperPath: exe, Policy: model.Policy{Filesystem: policy}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := cleanup(context.Background()); err != nil {
+				t.Error(err)
+			}
+		}()
+		var cfg appcontainer.Config
+		if err := json.Unmarshal([]byte(cmd.Env[appcontainer.Environment]), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		// Only normalize the two per-invocation identities. Preserve order and inheritance.
+		normalize := strings.NewReplacer(cfg.SID, "PROFILE", cfg.DenySID, "DENY")
+		var result strings.Builder
+		for _, path := range []string{root, child} {
+			sd, err := syswindows.GetNamedSecurityInfo(path, syswindows.SE_FILE_OBJECT, syswindows.DACL_SECURITY_INFORMATION)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result.WriteString(normalize.Replace(sd.String()))
+		}
+		return result.String()
+	}
+	if want, got := snapshot(""), snapshot(root); got != want {
+		t.Fatalf("batched runtime ACL %s, want %s", got, want)
 	}
 }

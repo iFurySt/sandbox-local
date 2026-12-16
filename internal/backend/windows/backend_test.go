@@ -102,3 +102,28 @@ func TestFilesystemPlansDoNotModifyAncestors(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimeBatchRequiresBothRulesAndNoOtherGrant(t *testing.T) {
+	root := t.TempDir()
+	for _, test := range []struct {
+		name   string
+		policy model.FilesystemPolicy
+		batch  bool
+	}{
+		{"read only", model.FilesystemPolicy{ReadAllow: []string{root}}, false},
+		{"write deny only", model.FilesystemPolicy{WriteDeny: []string{root}}, false},
+		{"also writable", model.FilesystemPolicy{ReadAllow: []string{root}, WriteAllow: []string{root}, WriteDeny: []string{root}}, false},
+		{"also read denied", model.FilesystemPolicy{ReadAllow: []string{root}, ReadDeny: []string{root}, WriteDeny: []string{root}}, false},
+		{"paired", model.FilesystemPolicy{ReadAllow: []string{root}, WriteDeny: []string{root}}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			plans, _, err := filesystemPlans(test.policy, t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := runtimeWriteDeny(plans, root) != nil; got != test.batch {
+				t.Fatalf("batch = %v, want %v", got, test.batch)
+			}
+		})
+	}
+}

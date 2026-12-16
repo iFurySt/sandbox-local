@@ -70,6 +70,7 @@ type appContainerState struct {
 	profile *appcontainer.Profile
 	denySID *syswindows.SID
 	paths   []string
+	batched string
 }
 
 func prepareAppContainer(ctx context.Context, req model.Request) (model.PreparedCommand, model.Cleanup, error) {
@@ -102,7 +103,11 @@ func prepareAppContainer(ctx context.Context, req model.Request) (model.Prepared
 	fail := func(err error) (model.PreparedCommand, model.Cleanup, error) {
 		return model.PreparedCommand{}, nil, errors.Join(err, state.cleanup(context.WithoutCancel(ctx)))
 	}
+	runtimeDeny := runtimeWriteDeny(plans, req.Policy.Filesystem.ReadOnlyRuntime)
 	for _, plan := range plans {
+		if plan.path == state.batched {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return fail(err)
 		}
@@ -122,8 +127,24 @@ func prepareAppContainer(ctx context.Context, req model.Request) (model.Prepared
 		}
 		// DELETE_CHILD on a writable parent would override a child's DELETE
 		// denial. Children instead inherit DELETE and explicit denials win.
+		var deny syswindows.EXPLICIT_ACCESS
 		if plan.mode == syswindows.GRANT_ACCESS {
 			entry.AccessPermissions &^= fileDeleteChild | syswindows.WRITE_DAC | syswindows.WRITE_OWNER
+			deny = entry
+			deny.AccessMode = syswindows.DENY_ACCESS
+			deny.AccessPermissions = syswindows.WRITE_DAC | syswindows.WRITE_OWNER
+			deny.Trustee.TrusteeValue = syswindows.TrusteeValueFromSID(denySID)
+		}
+		if runtimeDeny != nil && plan.path == runtimeDeny.path && plan.mode == syswindows.GRANT_ACCESS && info.IsDir() {
+			writeDeny := deny
+			writeDeny.AccessPermissions = runtimeDeny.mask
+			// A failed combined edit must never take the read-only installation fallback.
+			if err := updateAppContainerACL(ctx, plan.path, entry, deny, writeDeny); err != nil {
+				return fail(fmt.Errorf("apply runtime ACL to %q: %w", plan.path, err))
+			}
+			state.batched = plan.path
+			state.paths = append(state.paths, plan.path)
+			continue
 		}
 		if err := updateAppContainerACL(ctx, plan.path, entry); err != nil {
 			// Read-only system installations can already be exposed to ALL
@@ -137,10 +158,6 @@ func prepareAppContainer(ctx context.Context, req model.Request) (model.Prepared
 		}
 		state.paths = append(state.paths, plan.path)
 		if plan.mode == syswindows.GRANT_ACCESS {
-			deny := entry
-			deny.AccessMode = syswindows.DENY_ACCESS
-			deny.AccessPermissions = syswindows.WRITE_DAC | syswindows.WRITE_OWNER
-			deny.Trustee.TrusteeValue = syswindows.TrusteeValueFromSID(denySID)
 			if err := updateAppContainerACL(ctx, plan.path, deny); err != nil {
 				return fail(fmt.Errorf("protect AppContainer resource ACL: %w", err))
 			}
@@ -162,9 +179,16 @@ func prepareAppContainer(ctx context.Context, req model.Request) (model.Prepared
 	}, state.cleanup, nil
 }
 
-func updateAppContainerACL(ctx context.Context, path string, entry syswindows.EXPLICIT_ACCESS) error {
+func updateAppContainerACL(ctx context.Context, path string, entries ...syswindows.EXPLICIT_ACCESS) error {
 	return editAppContainerACL(ctx, path, func(old *syswindows.ACL) (*syswindows.ACL, error) {
-		return syswindows.ACLFromEntries([]syswindows.EXPLICIT_ACCESS{entry}, old)
+		var err error
+		for _, entry := range entries {
+			old, err = syswindows.ACLFromEntries([]syswindows.EXPLICIT_ACCESS{entry}, old)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return old, nil
 	})
 }
 
@@ -203,8 +227,16 @@ func (s *appContainerState) cleanup(ctx context.Context) error {
 		seen[key] = true
 		// Remove only this invocation's SID, preserving overlapping runs and
 		// unrelated ACL changes made while the command was running.
+		if path == s.batched {
+			if err := editAppContainerACL(ctx, path, func(old *syswindows.ACL) (*syswindows.ACL, error) {
+				return removeInvocationACE(old, s.profile.SID, s.denySID)
+			}); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("remove runtime ACL from %q: %w", path, err))
+			}
+			continue
+		}
 		for _, sid := range []*syswindows.SID{s.profile.SID, s.denySID} {
-			if err := editAppContainerACL(ctx, path, func(old *syswindows.ACL) (*syswindows.ACL, error) { return removeInvocationACE(old, sid) }); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := editAppContainerACL(ctx, path, func(old *syswindows.ACL) (*syswindows.ACL, error) { return removeInvocationACE(old, sid, nil) }); err != nil && !errors.Is(err, os.ErrNotExist) {
 				errs = append(errs, fmt.Errorf("remove AppContainer ACL from %q: %w", path, err))
 			}
 		}
