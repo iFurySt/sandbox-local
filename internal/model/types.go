@@ -73,7 +73,7 @@ type Policy struct {
 
 type FilesystemPolicy struct {
 	// ReadOnlyRuntime hints at a Windows directory whose existing read grant and write denial can be applied together. It grants no access.
-	ReadOnlyRuntime string
+	ReadOnlyRuntime string `json:"-"`
 	ReadDeny        []string
 	ReadAllow       []string
 	WriteAllow      []string
